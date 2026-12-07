@@ -356,6 +356,29 @@
     margin-top:10px;
   }
 
+  .halkhata-btn{
+    width:100%;
+    padding:20px 16px;
+    border-radius:var(--radius);
+    border:none;
+    background:#8a5a00;
+    color:#fff;
+    font-size:18px;
+    font-weight:700;
+    font-family:inherit;
+    cursor:pointer;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:10px;
+    margin-top:10px;
+  }
+  .hk-day-row{display:flex;gap:8px;margin-top:8px;}
+  .hk-day-btn{flex:1;padding:12px 10px;border:2px solid #cbd5e1;border-radius:10px;background:#fff;color:#222;font-family:inherit;font-size:16px;font-weight:700;cursor:pointer;}
+  .hk-day-btn.on{border-color:#8a5a00;background:#fff4dc;color:#6b4300;}
+  .hk-date-input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font-family:inherit;font-size:16px;background:#fff;color:#222;margin-top:6px;}
+  .hk-msg{margin-top:10px;font-size:13px;color:#b42318;font-weight:700;min-height:18px;}
+
   .activity-row{
     border:1px solid var(--line);
     border-radius:8px;
@@ -853,6 +876,7 @@ const connDot = document.getElementById('connDot');
 const connText = document.getElementById('connText');
 
 function getStepLabels(){
+  if(flowMode === 'halkhata') return ['রুট', 'রিটেইলার', 'তারিখ'];
   return flowMode === 'collection'
     ? ['রুট', 'রিটেইলার', 'টাকা', 'রিভিউ']
     : ['রুট', 'রিটেইলার', 'পণ্য', 'রিভিউ'];
@@ -1197,12 +1221,13 @@ function updateStickyOffsets(){
 window.addEventListener('resize', updateStickyOffsets);
 
 function renderStep(){
-  document.body.classList.toggle('prod-step', step===3 && flowMode!=='collection');
+  document.body.classList.toggle('prod-step', step===3 && flowMode!=='collection' && flowMode!=='halkhata');
   requestAnimationFrame(updateStickyOffsets);
   renderStepsBar();
   if(step===0) return renderDashboard();
   if(step===1) return renderRouteStep();
   if(step===2) return renderRetailerStep();
+  if(step===3 && flowMode==='halkhata') return renderHalkhataStep();
   if(step===3) return flowMode==='collection' ? renderCollectionAmountStep() : renderProductStep();
   if(step===4) return flowMode==='collection' ? renderCollectionReviewStep() : renderReviewStep();
 }
@@ -1307,6 +1332,7 @@ function renderDashboard(){
     <div id="statsContainer"></div>
     <button class="big-order-btn" id="startOrderBtn">📦 অর্ডার জমা দিন <span class="arrow">→</span></button>
     <button class="collect-btn" id="startCollectBtn">💰 কালেকশন জমা দিন <span class="arrow">→</span></button>
+    ${halkhataEnabled() ? '<button class="halkhata-btn" id="startHalkhataBtn">📅 হালখাতার তারিখ জমা দিন <span class="arrow">→</span></button>' : ''}
     <div class="panel" style="margin-top:14px;">
       <div class="field-label">📅 কার্যক্রমের তারিখ নির্বাচন করুন</div>
       <div style="display:flex;gap:8px;align-items:center;margin:8px 0 12px;">
@@ -1324,6 +1350,13 @@ function renderDashboard(){
   document.getElementById('startCollectBtn').onclick = ()=>{
     flowMode = 'collection'; collectionDraft = { amount: '', note: '' }; step = 1; renderStep();
   };
+  const startHalkhataBtn = document.getElementById('startHalkhataBtn');
+  if(startHalkhataBtn){
+    startHalkhataBtn.onclick = ()=>{
+      if(orderSubmitInProgress) return;
+      flowMode = 'halkhata'; halkhataDraft = { retailerId: null, days: 1, d1: '', d2: '' }; selectedRoute = null; selectedRetailer = null; step = 1; renderStep();
+    };
+  }
   renderDashboardStats();
   const datePicker = document.getElementById('activityDatePicker');
   const todayBtn = document.getElementById('activityTodayBtn');
@@ -1769,6 +1802,148 @@ function renderCollectionReviewStep(){
       <div class="invoice-total-row"><span>জমার টাকা</span><span class="amt">৳${Number(collectionDraft.amount||0).toLocaleString('en-BD')}</span></div>
       ${collectionDraft.note ? `<div style="padding:12px;border-top:1px dashed var(--line);font-size:13px;">নোট: ${String(collectionDraft.note).replace(/</g,'&lt;')}</div>` : ''}
     </div>`;
+}
+
+// ================= হালখাতার তারিখ জমা =================
+// অ্যাডমিনের সেটিংসে "হালখাতা" বন্ধ থাকলে (appData.appSettings.halkhataEnabled === false) এই অপশন লুকানো থাকে।
+function halkhataEnabled(){ return !(appSettings && appSettings.halkhataEnabled === false); }
+
+let halkhataDraft = { retailerId: null, days: 1, d1: '', d2: '' };
+let halkhataExisting = {}; // retailerId -> আগে জমা দেওয়া ডকুমেন্ট (বা null)
+
+function halkhataDocId(r){ return String((r && r.id) || '').replace(/[^A-Za-z0-9_\-]/g, '_'); }
+
+function halkhataBn(v){ return String(v).replace(/[0-9]/g, x=>'০১২৩৪৫৬৭৮৯'[Number(x)]); }
+function halkhataFmt(iso){ return iso ? halkhataBn(String(iso).split('-').reverse().join('/')) : ''; }
+
+function getHalkhataValidation(){
+  const today = getLocalISODate();
+  const d1 = halkhataDraft.d1, d2 = halkhataDraft.d2;
+  if(!d1) return { ok:false, msg:'' };
+  if(d1 < today) return { ok:false, msg:'আগের তারিখ দেওয়া যাবে না — আজ বা পরের তারিখ বেছে নিন।' };
+  if(halkhataDraft.days === 2){
+    if(!d2) return { ok:false, msg:'' };
+    if(d2 < today) return { ok:false, msg:'আগের তারিখ দেওয়া যাবে না — আজ বা পরের তারিখ বেছে নিন।' };
+    if(d1 === d2) return { ok:false, msg:'দুটো তারিখ আলাদা হতে হবে।' };
+  }
+  return { ok:true, msg:'' };
+}
+
+function updateHalkhataValidity(){
+  const v = getHalkhataValidation();
+  nextBtn.disabled = !v.ok || orderSubmitInProgress;
+  const m = document.getElementById('hkMsg');
+  if(m) m.textContent = v.msg;
+}
+
+function renderHalkhataStep(){
+  const r = selectedRetailer;
+  if(!r){ step = 2; return renderStep(); }
+  bottomBar.style.display = 'flex';
+  backBtn.onclick = ()=>{ step = 2; renderStep(); };
+  nextBtn.className = 'btn btn-primary';
+  nextBtn.textContent = 'হালখাতার তারিখ জমা দিন';
+  nextBtn.onclick = submitHalkhata;
+
+  const ex = halkhataExisting[r.id];
+  // রিটেইলার বদলালে খসড়া নতুন করে শুরু হয়; আগে জমা দেওয়া তারিখ থাকলে সেটা আগে থেকে বসানো থাকে
+  if(halkhataDraft.retailerId !== r.id){
+    const exDates = (ex && Array.isArray(ex.dates)) ? ex.dates : [];
+    halkhataDraft = { retailerId: r.id, days: exDates.length === 2 ? 2 : 1, d1: exDates[0] || '', d2: exDates[1] || '' };
+  }
+  // আগে জমা দেওয়া তারিখ এখনো আনা না হলে একবার আনা হয় (শুধু ১টা ডকুমেন্ট পড়া)
+  if(ex === undefined){
+    halkhataExisting[r.id] = null;
+    db.collection('halkhata_dates').doc(halkhataDocId(r)).get().then(doc=>{
+      halkhataExisting[r.id] = doc.exists ? doc.data() : null;
+      if(doc.exists && step === 3 && flowMode === 'halkhata' && selectedRetailer && selectedRetailer.id === r.id
+         && !halkhataDraft.d1 && !halkhataDraft.d2){
+        const dts = Array.isArray(doc.data().dates) ? doc.data().dates : [];
+        halkhataDraft = { retailerId: r.id, days: dts.length === 2 ? 2 : 1, d1: dts[0] || '', d2: dts[1] || '' };
+      }
+      if(step === 3 && flowMode === 'halkhata' && selectedRetailer && selectedRetailer.id === r.id) renderHalkhataStep();
+    }).catch(e=>console.error('halkhata read error:', e));
+  }
+
+  const today = getLocalISODate();
+  const due = getSpoRetailerDue(r);
+  const exNow = halkhataExisting[r.id];
+  const exNote = (exNow && Array.isArray(exNow.dates) && exNow.dates.length)
+    ? `<div style="margin-top:8px;padding:8px 10px;background:#fff4dc;border-radius:8px;font-size:13px;color:#6b4300;">আগে জমা দেওয়া তারিখ: <b>${exNow.dates.map(halkhataFmt).join(' ও ')}</b> — নতুন তারিখ জমা দিলে এটা বদলে যাবে।</div>` : '';
+  mainArea.innerHTML = `
+    <div class="panel">
+      <div class="field-label">হালখাতার তারিখ জমা</div>
+      <div style="font-weight:700;margin-top:6px;font-size:16px;">${r.trader || r.name}</div>
+      <div style="font-size:13px;color:var(--ink-soft);margin-top:2px;">${r.name} · রুট: ${selectedRoute || ''}</div>
+      ${due === null ? '' : `<div style="font-size:13px;color:#000;font-weight:900;margin-top:4px;">বর্তমান বাকি: ৳${due.toLocaleString('en-BD')}</div>`}
+      ${exNote}
+    </div>
+    <div class="panel" style="margin-top:12px;">
+      <div class="field-label">হালখাতা কয় দিন?</div>
+      <div class="hk-day-row">
+        <button type="button" class="hk-day-btn ${halkhataDraft.days === 1 ? 'on' : ''}" id="hkDay1">১ দিন</button>
+        <button type="button" class="hk-day-btn ${halkhataDraft.days === 2 ? 'on' : ''}" id="hkDay2">২ দিন</button>
+      </div>
+      <div class="field-label" style="margin-top:14px;">${halkhataDraft.days === 2 ? '১ম দিনের তারিখ' : 'হালখাতার তারিখ'}</div>
+      <input type="date" class="hk-date-input" id="hkDate1" min="${today}" value="${halkhataDraft.d1 || ''}">
+      ${halkhataDraft.days === 2 ? `
+      <div class="field-label" style="margin-top:12px;">২য় দিনের তারিখ</div>
+      <input type="date" class="hk-date-input" id="hkDate2" min="${today}" value="${halkhataDraft.d2 || ''}">` : ''}
+      <div class="hk-msg" id="hkMsg"></div>
+    </div>`;
+  document.getElementById('hkDay1').onclick = ()=>{ halkhataDraft.days = 1; renderHalkhataStep(); };
+  document.getElementById('hkDay2').onclick = ()=>{ halkhataDraft.days = 2; renderHalkhataStep(); };
+  document.getElementById('hkDate1').addEventListener('change', e=>{ halkhataDraft.d1 = e.target.value || ''; updateHalkhataValidity(); });
+  const d2el = document.getElementById('hkDate2');
+  if(d2el) d2el.addEventListener('change', e=>{ halkhataDraft.d2 = e.target.value || ''; updateHalkhataValidity(); });
+  updateHalkhataValidity();
+}
+
+async function submitHalkhata(){
+  if(orderSubmitInProgress) return;
+  orderSubmitInProgress = true;
+  const authUser = firebase.auth().currentUser;
+  if(!authUser){orderSubmitInProgress=false;showToast('Firebase লগইন নেই — আবার লগইন করুন','error');showLogin();return;}
+  if(authUser.uid!==SPO_ALLOWED_UID){orderSubmitInProgress=false;showToast('এই Firebase account এই SPO অ্যাপের জন্য অনুমোদিত নয়','error');await firebase.auth().signOut();return;}
+  if(!navigator.onLine){orderSubmitInProgress=false;showToast('ইন্টারনেট সংযোগ নেই — নেট এলে আবার চেষ্টা করুন','error');return;}
+  if(!halkhataEnabled()){orderSubmitInProgress=false;showToast('হালখাতা অপশন এখন বন্ধ আছে','error');step=0;renderStep();return;}
+  const v = getHalkhataValidation();
+  if(!v.ok){orderSubmitInProgress=false;showToast(v.msg || 'তারিখ বেছে নিন','error');return;}
+  const r = selectedRetailer;
+  if(!r || !r.id){orderSubmitInProgress=false;showToast('রিটেইলার পাওয়া যায়নি','error');return;}
+  const dates = (halkhataDraft.days === 2 ? [halkhataDraft.d1, halkhataDraft.d2] : [halkhataDraft.d1]).slice().sort();
+  nextBtn.disabled = true; nextBtn.textContent = 'পাঠানো হচ্ছে…';
+  let slowTimer = null;
+  try{
+    const ref = db.collection('halkhata_dates').doc(halkhataDocId(r));
+    // আগে জমা দেওয়া তারিখ হারিয়ে যায় না — নতুন তারিখ জমা দিলে পুরোনোটা history-তে রাখা হয়
+    let history = [];
+    const oldDoc = await ref.get();
+    if(oldDoc.exists){
+      const o = oldDoc.data() || {};
+      history = Array.isArray(o.history) ? o.history.slice(-19) : [];
+      if(Array.isArray(o.dates) && o.dates.length) history.push({ dates: o.dates, submittedAt: o.submittedAt || '' });
+    }
+    const data = {
+      id: ref.id, retailerId: r.id, retailerName: r.name || '', retailerTrader: r.trader || '',
+      route: selectedRoute || '', dates, dayCount: dates.length,
+      submittedAt: new Date().toISOString(), createdByUid: authUser.uid, history
+    };
+    slowTimer = setTimeout(()=>{showToast('⚠️ পাঠাতে দেরি হচ্ছে। আবার সাবমিট করবেন না — নেট এলে নিজে থেকেই চলে যাবে।','error');}, 8000);
+    await ref.set(data);
+    clearTimeout(slowTimer);
+    orderSubmitInProgress = false; nextBtn.disabled = false; nextBtn.textContent = 'হালখাতার তারিখ জমা দিন';
+    halkhataExisting[r.id] = data;
+    halkhataDraft = { retailerId: null, days: 1, d1: '', d2: '' };
+    selectedRetailer = null;
+    showSuccessPopup('হালখাতার তারিখ জমা হয়েছে', dates.map(halkhataFmt).join(' ও '), ()=>{ flowMode = 'order'; step = 0; renderStep(); });
+  }catch(err){
+    clearTimeout(slowTimer);
+    orderSubmitInProgress = false; nextBtn.disabled = false; nextBtn.textContent = 'হালখাতার তারিখ জমা দিন';
+    let msg = err && err.message ? String(err.message) : 'অজানা Firebase error';
+    if(err && (/permission-denied|missing or insufficient permissions|permission/i.test(String(err.code||'')) || /permission-denied|missing or insufficient permissions|permission/i.test(msg))) msg = 'Firestore Security Rules এই SPO account-কে halkhata_dates কালেকশনে লেখার অনুমতি দেয়নি। অ্যাডমিনকে রুলস হালনাগাদ করতে বলুন।';
+    showToast(msg, 'error'); console.error('HALKHATA SUBMIT ERROR:', err);
+  }
 }
 
 async function submitCollection(){
