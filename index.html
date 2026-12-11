@@ -860,6 +860,7 @@ let invalidProducts = new Set();
 let expandedActivityId = null;
 let collectionDraft = { amount: '', note: '' };
 let editingOrderId = null; // pending থাকা কোনো অর্ডার এডিট করা হলে তার Firestore আইডি এখানে থাকে
+let editingOrderRevision = null;
 let dashboardDate = null; // retained for compatibility; dashboard cards always mirror Admin's current-day cards
 let retailerCollectionsLive = [];
 let spoTodayData = null;   // এডমিনের লেখা 'sales_system/spoToday' (আজকের বিক্রি/কালেকশন + রিটেইলারের বাকি)
@@ -890,6 +891,15 @@ function showToast(msg, type=''){
   setTimeout(()=>t.remove(), 2600);
 }
 
+function escapeHtml(value){
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // অর্ডার/কালেকশন Firebase-এ পাঠানোর সময় বড় লোডিং লোগো দেখানো
 let submitLoadingOverlay = null;
 function startSubmitLoading(message='ডেটা পাঠানো হচ্ছে…'){
@@ -900,7 +910,7 @@ function startSubmitLoading(message='ডেটা পাঠানো হচ্�
     <div class="submit-loading-box">
       <img class="submit-loading-logo" src="${data_uri}" alt="লোড হচ্ছে" />
       <div class="submit-loading-title">অপেক্ষা করুন</div>
-      <div class="submit-loading-sub">${message}</div>
+      <div class="submit-loading-sub">${escapeHtml(message)}</div>
     </div>`;
   document.body.appendChild(overlay);
   submitLoadingOverlay = overlay;
@@ -919,8 +929,8 @@ function showSuccessPopup(title, subtitle, onDone){
   overlay.innerHTML = `
     <div class="success-box">
       <div class="success-check">✓</div>
-      <div class="success-title">${title}</div>
-      <div class="success-sub">${subtitle}</div>
+      <div class="success-title">${escapeHtml(title)}</div>
+      <div class="success-sub">${escapeHtml(subtitle)}</div>
     </div>`;
   document.body.appendChild(overlay);
   const finish = ()=>{ overlay.remove(); if(onDone) onDone(); };
@@ -1050,10 +1060,11 @@ function renderStepsBar(){
   });
 }
 
-homeBtn.onclick = ()=>{
-  step = 0; flowMode = 'order'; selectedRoute = null; selectedRetailer = null; cart = {}; productSearch=''; invalidProducts.clear(); editingOrderId = null;
+function goHome(){
+  step = 0; flowMode = 'order'; selectedRoute = null; selectedRetailer = null; cart = {}; productSearch=''; invalidProducts.clear(); editingOrderId = null; editingOrderRevision = null;
   renderStep();
-};
+}
+homeBtn.onclick = goHome;
 
 // ---------------- auth + data load ----------------
 // SPO অবশ্যই Firebase Email/Password Auth দিয়ে লগইন করবে।
@@ -1110,7 +1121,7 @@ let activityDayLoading = false;
 
 function docsToMap(snap){
   const m = new Map();
-  snap.docs.forEach(d=>{ const o = d.data(); m.set(o.id || d.id, o); });
+  snap.docs.forEach(d=>m.set(d.id, { ...d.data(), id: d.id }));
   return m;
 }
 // অগ্রাধিকার: সাম্প্রতিক লাইভ > পেন্ডিং লাইভ > দিনভিত্তিক (শুধু চূড়ান্ত স্ট্যাটাসের ডকুমেন্ট)
@@ -1201,6 +1212,7 @@ function startListening(){
   // এডমিন আজকের সংখ্যা ও রিটেইলারের বাকি একটা ছোট ডকুমেন্টে লিখে রাখে, শুধু সেটাই পড়া হয়।
   const unsubSpoToday=db.collection('sales_system').doc('spoToday').onSnapshot((doc)=>{spoTodayData=doc.exists?doc.data():null;spoTodayLoaded=true;if(step===0)renderStep();},(err)=>console.error('spoToday read error:',err));
   stopDataListeners=[unsubApp,unsubSpoToday,...ownUnsubs];
+  if(navigator.onLine && !sendingOrderSubmission) resumePendingOrder();
 }
 
 // ---------------- step renderers ----------------
@@ -1221,6 +1233,7 @@ function updateStickyOffsets(){
 window.addEventListener('resize', updateStickyOffsets);
 
 function renderStep(){
+  backBtn.disabled = false;
   document.body.classList.toggle('prod-step', step===3 && flowMode!=='collection' && flowMode!=='halkhata');
   requestAnimationFrame(updateStickyOffsets);
   renderStepsBar();
@@ -1336,16 +1349,19 @@ function renderDashboard(){
     <div class="panel" style="margin-top:14px;">
       <div class="field-label">📅 কার্যক্রমের তারিখ নির্বাচন করুন</div>
       <div style="display:flex;gap:8px;align-items:center;margin:8px 0 12px;">
-        <input id="activityDatePicker" type="date" value="${dashboardDate}" style="flex:1;min-width:0;padding:11px 12px;border:1px solid #cbd5e1;border-radius:8px;font-family:inherit;font-size:15px;background:#fff;color:#222;">
+        <input id="activityDatePicker" type="date" value="${escapeHtml(dashboardDate)}" style="flex:1;min-width:0;padding:11px 12px;border:1px solid #cbd5e1;border-radius:8px;font-family:inherit;font-size:15px;background:#fff;color:#222;">
         <button type="button" id="activityTodayBtn" style="padding:10px 12px;border:0;border-radius:8px;background:var(--navy);color:#fff;font-family:inherit;font-weight:700;white-space:nowrap;">আজ</button>
       </div>
       <div class="field-label" id="activityLabel"></div>
       <div id="activityList"></div>
     </div>
   `;
-  document.getElementById('startOrderBtn').onclick = ()=>{
+  const startOrder = document.getElementById('startOrderBtn');
+  if(getPendingOrderSubmission()) startOrder.textContent = 'আগের অর্ডারের অবস্থা যাচাই করুন';
+  startOrder.onclick = ()=>{
     if(orderSubmitInProgress) return;
-    flowMode = 'order'; editingOrderId = null; cart = {}; selectedRoute = null; selectedRetailer = null; step = 1; renderStep();
+    if(getPendingOrderSubmission()){ resumePendingOrder(); return; }
+    flowMode = 'order'; editingOrderId = null; editingOrderRevision = null; cart = {}; selectedRoute = null; selectedRetailer = null; step = 1; renderStep();
   };
   document.getElementById('startCollectBtn').onclick = ()=>{
     flowMode = 'collection'; collectionDraft = { amount: '', note: '' }; step = 1; renderStep();
@@ -1392,7 +1408,7 @@ function renderDashboardStats(){
         <div class="value" style="color:var(--ok);">${money(s.dayCollectionTotal)}</div>
         <div class="note">${s.dayCollectionCount.toLocaleString('bn-BD')}টি এন্ট্রি</div>
       </div>
-    </div>${updNote ? `<div style="font-size:11px;color:var(--ink-soft);text-align:right;margin:-6px 2px 10px;">${updNote}</div>` : ''}`;
+    </div>${updNote ? `<div style="font-size:11px;color:var(--ink-soft);text-align:right;margin:-6px 2px 10px;">${escapeHtml(updNote)}</div>` : ''}`;
   const lbl = document.getElementById('activityLabel');
   if(lbl){
     const selected = parseBanglaOrISODate(dashboardDate || getLocalISODate());
@@ -1408,15 +1424,18 @@ function toBnDigits(value){
 }
 
 function getMyActivity(){
-  const myOrders = allOrders.filter(o=>o.srName===SPO_NAME).map(o=>({
+  const uid = firebase.auth().currentUser?.uid;
+  if(!uid) return [];
+  const isMine = record => record?.createdByUid === uid;
+  const myOrders = allOrders.filter(isMine).map(o=>({
     type:'order', id:o.id, date:o.date||'', createdAt:o.createdAt||0, status:o.status||'pending',
     retailerLabel: (o.retailerTrader||o.retailerName||'—') + (o.retailerName && o.retailerTrader ? ' ('+o.retailerName+')' : ''),
-    route:o.route||'', items:o.items||[]
+    route:o.route||'', items:Array.isArray(o.items) ? o.items.filter(it=>it && typeof it==='object') : []
   }));
-  const myCols = allCollections.filter(o=>o.srName===SPO_NAME).map(o=>({
+  const myCols = allCollections.filter(isMine).map(o=>({
     type:'collection', id:o.id, date:o.date||'', createdAt:o.createdAt||0, status:o.status||'pending',
     retailerLabel: (o.retailerTrader||o.retailerName||'—') + (o.retailerName && o.retailerTrader ? ' ('+o.retailerName+')' : ''),
-    route:o.route||'', amount:o.amount||0, note:o.note||''
+    route:o.route||'', amount:o.amount||0, approvedAmount:o.approvedAmount, note:o.note||''
   }));
   const all = [...myOrders, ...myCols];
   const filtered = all.filter(item=>{
@@ -1455,7 +1474,10 @@ function toggleActivity(id){
 // এখান থেকে সেই অর্ডারটাই এডিট করে আরও পণ্য যুক্ত করে আবার সাবমিট করা
 // যাবে — নতুন আলাদা অর্ডার তৈরি হবে না, একই অর্ডারই আপডেট হবে।
 function editOrder(orderId){
-  const order = allOrders.find(o=>o.id===orderId);
+  if(getPendingOrderSubmission()){ resumePendingOrder(); return; }
+  const uid = firebase.auth().currentUser?.uid;
+  if(!uid) return;
+  const order = allOrders.find(o=>o.id===orderId && o.createdByUid===uid);
   if(!order) return;
   if(order.status && order.status!=='pending'){
     showToast('এই অর্ডারটা আর এডিট করা যাবে না (ইতিমধ্যে সিদ্ধান্ত হয়ে গেছে)', 'error');
@@ -1468,6 +1490,7 @@ function editOrder(orderId){
     return;
   }
   editingOrderId = order.id;
+  editingOrderRevision = orderEditVersion(order);
   selectedRoute = order.route;
   selectedRetailer = ret;
   cart = {};
@@ -1485,6 +1508,18 @@ function editOrder(orderId){
   renderStep();
 }
 
+function collectionActivityDetails(item){
+  const requested = 'অনুরোধের অঙ্ক: ৳' + Number(item.amount || 0).toLocaleString('en-BD');
+  let approved = '';
+  if(item.status === 'approved' || item.status === 'done'){
+    approved = Number.isFinite(item.approvedAmount) && item.approvedAmount > 0
+      ? '<br/>অনুমোদনের অঙ্ক: ৳' + item.approvedAmount.toLocaleString('en-BD')
+      : '<br/>অনুমোদনের অঙ্ক রেকর্ডে নেই';
+  }
+  const note = item.note ? '<br/>নোট: ' + escapeHtml(item.note) : '';
+  return requested + approved + note;
+}
+
 function renderActivityList(){
   const listEl = document.getElementById('activityList');
   if(!listEl) return;
@@ -1497,22 +1532,37 @@ function renderActivityList(){
   listEl.innerHTML = items.map(item=>{
     const st = statusMeta(item.status, item.type);
     const orderTotal = item.type==='order' ? getOrderGrandTotal(item) : 0;
+    const orderLines = item.type==='order' ? item.items.map(it=>{
+      const amounts = [];
+      if(it.cartonQty) amounts.push(it.cartonQty + ' কার্টুন');
+      if(it.pieceQty) amounts.push(it.pieceQty + ' পিস');
+      return escapeHtml((it.productName ?? '') + ' — ' + amounts.join(' + '));
+    }).join('<br/>') : '';
     const detail = item.type==='order'
-      ? `${item.items.map(it=>`${it.productName} — ${it.cartonQty? it.cartonQty+' কার্টুন' : ''}${it.cartonQty && it.pieceQty ? ' + ' : ''}${it.pieceQty? it.pieceQty+' পিস' : ''}`).join('<br/>')}<div style="margin-top:8px;font-weight:800;color:var(--navy);">মোট দাম MRP = ৳${(Math.round(orderTotal/0.84)).toLocaleString('en-BD')}<br/><span style="display:inline-block;margin-top:3px;">ডিসকাউন্ট দাম = ৳${orderTotal.toLocaleString('en-BD')} (১৬% বাদে)</span></div>`
-      : `জমার টাকা: ৳${Number(item.amount||0).toLocaleString('en-BD')}${item.note ? '<br/>নোট: '+item.note : ''}`;
+      ? `${orderLines}<div style="margin-top:8px;font-weight:800;color:var(--navy);">মোট দাম MRP = ৳${(Math.round(orderTotal/0.84)).toLocaleString('en-BD')}<br/><span style="display:inline-block;margin-top:3px;">ডিসকাউন্ট দাম = ৳${orderTotal.toLocaleString('en-BD')} (১৬% বাদে)</span></div>`
+      : collectionActivityDetails(item);
     const canEdit = item.type==='order' && st.cls==='pending';
     return `
-      <div class="activity-row ${expandedActivityId===item.id ? 'expanded' : ''}" onclick="toggleActivity('${item.id}')">
+      <div class="activity-row ${expandedActivityId===item.type+':'+item.id ? 'expanded' : ''}">
         <div class="a-top">
           <div>
-            <div class="a-name">${item.retailerLabel}</div>
-            <div class="a-date">${item.route} · ${item.date} · ${item.type==='order' ? 'অর্ডার' : 'কালেকশন'}</div>
+            <div class="a-name">${escapeHtml(item.retailerLabel)}</div>
+            <div class="a-date">${escapeHtml(item.route)} · ${escapeHtml(item.date)} · ${item.type==='order' ? 'অর্ডার' : 'কালেকশন'}</div>
           </div>
           <span class="activity-status ${st.cls}">${st.label}</span>
         </div>
-        <div class="activity-detail">${detail}${canEdit ? `<br/><button type="button" class="btn" style="margin-top:8px;padding:8px 12px;font-size:13px;background:var(--navy);color:#fff;border:none;border-radius:6px;" onclick="event.stopPropagation(); editOrder('${item.id}')">✏️ এডিট করে আরও পণ্য যুক্ত করুন</button>` : ''}</div>
+        <div class="activity-detail">${detail}${canEdit ? `<br/><button type="button" class="btn activity-edit" style="margin-top:8px;padding:8px 12px;font-size:13px;background:var(--navy);color:#fff;border:none;border-radius:6px;">✏️ এডিট করে আরও পণ্য যুক্ত করুন</button>` : ''}</div>
       </div>`;
   }).join('');
+  listEl.querySelectorAll('.activity-row').forEach((row, index)=>{
+    const item = items[index];
+    row.addEventListener('click', ()=>toggleActivity(item.type + ':' + item.id));
+    const edit = row.querySelector('.activity-edit');
+    if(edit) edit.addEventListener('click', event=>{
+      event.stopPropagation();
+      editOrder(item.id);
+    });
+  });
 }
 
 function renderRouteStep(){
@@ -1530,7 +1580,7 @@ function renderRouteStep(){
   routes.forEach(r=>{
     const btn = document.createElement('button');
     btn.className = 'option-btn' + (selectedRoute===r ? ' selected' : '');
-    btn.innerHTML = `<span>${r}</span><span class="chev">‹</span>`;
+    btn.innerHTML = `<span>${escapeHtml(r)}</span><span class="chev">‹</span>`;
     btn.onclick = ()=>{
       selectedRoute = r;
       selectedRetailer = null;
@@ -1558,7 +1608,7 @@ function renderRetailerStep(){
   const list = retailers.filter(r=>r.route===selectedRoute);
   mainArea.innerHTML = `
     <div class="panel">
-      <div class="field-label">"${selectedRoute}" রুটের রিটেইলার বেছে নিন</div>
+      <div class="field-label">"${escapeHtml(selectedRoute)}" রুটের রিটেইলার বেছে নিন</div>
       <div class="option-list" id="retailerList"></div>
     </div>`;
   const wrap = document.getElementById('retailerList');
@@ -1574,7 +1624,7 @@ function renderRetailerStep(){
       const isSel = selectedRetailer && selectedRetailer.id===r.id && selectedRetailer.name===r.name;
       btn.className = 'option-btn' + (isSel ? ' selected' : '');
       const mobileStr = formatMobile(r.mobile);
-      btn.innerHTML = `<span>${r.trader || r.name}<span class="sub-line">${r.name}${mobileStr ? ' · 📞 '+mobileStr : ''}</span></span><span class="chev">‹</span>`;
+      btn.innerHTML = `<span>${escapeHtml(r.trader || r.name)}<span class="sub-line">${escapeHtml(r.name)}${mobileStr ? ' · 📞 '+escapeHtml(mobileStr) : ''}</span></span><span class="chev">‹</span>`;
       btn.onclick = ()=>{
         selectedRetailer = r;
         nextBtn.disabled = false;
@@ -1623,7 +1673,7 @@ function updateNextBtnForProducts(){
   if (warnEl) {
     if (invalidProducts.size > 0) {
       const names = Array.from(invalidProducts).join(', ');
-      warnEl.innerHTML = `<div style="background:#fdecea;color:#b3261e;border:1px solid #f5c2c0;border-radius:8px;padding:8px 10px;margin:6px 0;font-size:13px;">⚠️ এই পণ্য(গুলো)-তে স্টকের চেয়ে বেশি লেখা আছে, ঠিক না করা পর্যন্ত রিভিউতে যাওয়া যাবে না: <b>${names}</b></div>`;
+      warnEl.innerHTML = `<div style="background:#fdecea;color:#b3261e;border:1px solid #f5c2c0;border-radius:8px;padding:8px 10px;margin:6px 0;font-size:13px;">⚠️ এই পণ্য(গুলো)-তে স্টকের চেয়ে বেশি লেখা আছে, ঠিক না করা পর্যন্ত রিভিউতে যাওয়া যাবে না: <b>${escapeHtml(names)}</b></div>`;
     } else {
       warnEl.innerHTML = '';
     }
@@ -1639,7 +1689,7 @@ function renderProductListOnly(){
   updateNextBtnForProducts();
 
   if(filtered.length===0){
-    listEl.innerHTML = `<div class="empty-state">${q ? '"'+q+'" দিয়ে শুরু কোনো পণ্য স্টকে পাওয়া যায়নি।' : 'স্টকে কোনো পণ্য পাওয়া যায়নি।'}</div>`;
+    listEl.innerHTML = `<div class="empty-state">${q ? '"'+escapeHtml(q)+'" দিয়ে শুরু কোনো পণ্য স্টকে পাওয়া যায়নি।' : 'স্টকে কোনো পণ্য পাওয়া যায়নি।'}</div>`;
     return;
   }
 
@@ -1657,16 +1707,16 @@ function renderProductListOnly(){
       const row = document.createElement('div');
       row.className = 'product-row';
       row.innerHTML = `
-        <div class="p-name">${p.name}</div>
+        <div class="p-name">${escapeHtml(p.name)}</div>
         <div class="p-stock ${isLow ? 'low' : ''}">স্টকে আছে: ${Math.floor(availCartons)} কার্টুন (~${Math.round(availCartons*ppc)} পিস)${isLow ? ' ⚠️ কম' : ''}</div>
         <div class="qty-inputs">
           <div class="qty-field carton">
             <label>কার্টুন</label>
-            <input type="number" min="0" inputmode="numeric" data-name="${p.name}" data-kind="cartonQty" value="${existing.cartonQty || ''}" placeholder="কার্টুন" class="${over>0?'invalid':''}" />
+            <input type="number" min="0" inputmode="numeric" data-name="${escapeHtml(p.name)}" data-kind="cartonQty" value="${escapeHtml(existing.cartonQty || '')}" placeholder="কার্টুন" class="${over>0?'invalid':''}" />
           </div>
           <div class="qty-field piece">
             <label>পিস</label>
-            <input type="number" min="0" inputmode="numeric" data-name="${p.name}" data-kind="pieceQty" value="${existing.pieceQty || ''}" placeholder="পিস" class="${over>0?'invalid':''}" />
+            <input type="number" min="0" inputmode="numeric" data-name="${escapeHtml(p.name)}" data-kind="pieceQty" value="${escapeHtml(existing.pieceQty || '')}" placeholder="পিস" class="${over>0?'invalid':''}" />
           </div>
         </div>
         <div class="stock-error" style="display:${over>0?'block':'none'};">স্টকের চেয়ে বেশি — সর্বোচ্চ ${Math.floor(availCartons)} কার্টুন (~${Math.round(availCartons*ppc)} পিস) দেওয়া যাবে</div>`;
@@ -1700,12 +1750,14 @@ function renderProductListOnly(){
 function renderReviewStep(){
   bottomBar.style.display = 'flex';
   backBtn.onclick = ()=>{ step=3; renderStep(); };
-  nextBtn.textContent = editingOrderId ? 'অর্ডার আপডেট করুন' : 'অর্ডার সাবমিট করুন';
   nextBtn.className = 'btn btn-primary ok';
-  nextBtn.disabled = false;
+  updateOrderReviewButton();
   nextBtn.onclick = submitOrder;
 
   const items = Object.values(cart);
+  const retailer = selectedRetailer;
+  const retailerLabel = (retailer?.trader || retailer?.name || '') +
+    (retailer?.trader && retailer?.name ? ' (' + retailer.name + ')' : '');
 
   let grandTotal = 0;
   let rowsHtml = items.map((it, i)=>{
@@ -1721,8 +1773,8 @@ function renderReviewStep(){
     const unitLabel = it.cartonQty ? '/কার্টুন' : '/পিস';
     return `
       <tr>
-        <td class="inv-td-name">${i+1}. ${it.productName}</td>
-        <td class="inv-td-num">${qtyParts.join(' + ')}</td>
+        <td class="inv-td-name">${i+1}. ${escapeHtml(it.productName)}</td>
+        <td class="inv-td-num">${escapeHtml(qtyParts.join(' + '))}</td>
         <td class="inv-td-num">৳${unitPrice.toLocaleString('en-BD')}${unitLabel}</td>
         <td class="inv-td-num inv-td-total">৳${lineTotal.toLocaleString('en-BD')}</td>
       </tr>`;
@@ -1736,9 +1788,9 @@ function renderReviewStep(){
       </div>
       <div class="invoice-meta">
         <div><span>তারিখ</span><b>${getCurrentBanglaDate()}</b></div>
-        <div><span>এসপিও</span><b>${SPO_NAME}</b></div>
-        <div><span>রুট</span><b>${selectedRoute}</b></div>
-        <div><span>রিটেইলার</span><b>${selectedRetailer.trader || selectedRetailer.name}${selectedRetailer.trader && selectedRetailer.name ? ' ('+selectedRetailer.name+')' : ''}</b></div>
+        <div><span>এসপিও</span><b>${escapeHtml(SPO_NAME)}</b></div>
+        <div><span>রুট</span><b>${escapeHtml(selectedRoute)}</b></div>
+        <div><span>রিটেইলার</span><b>${escapeHtml(retailerLabel)}</b></div>
       </div>
       ${items.length ? `
       <div class="invoice-table-wrap">
@@ -1768,16 +1820,18 @@ function renderCollectionAmountStep(){
     <div class="panel">
       <div class="field-label">কালেকশনের টাকা লিখুন</div>
       <div style="background:var(--paper-2);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px;">
-        <div style="font-weight:800;">${selectedRetailer?.trader || selectedRetailer?.name || ''}</div>
+        <div style="font-weight:800;">${escapeHtml(selectedRetailer?.trader || selectedRetailer?.name)}</div>
         <div style="font-size:13px;color:#000;font-weight:900;margin-top:4px;">বর্তমান বাকি: ${currentDue===null?'—':'৳'+currentDue.toLocaleString('en-BD')}</div>
       </div>
       <label class="field-label" for="collectionAmountInput">জমার টাকা</label>
-      <input id="collectionAmountInput" class="search-box" type="number" min="1" inputmode="numeric" placeholder="টাকার পরিমাণ" value="${collectionDraft.amount||''}" />
+      <input id="collectionAmountInput" class="search-box" type="number" min="1" inputmode="numeric" placeholder="টাকার পরিমাণ" />
       <label class="field-label" for="collectionNoteInput" style="margin-top:12px;">নোট (ঐচ্ছিক)</label>
-      <textarea id="collectionNoteInput" class="search-box" rows="3" placeholder="প্রয়োজনে নোট লিখুন">${collectionDraft.note||''}</textarea>
+      <textarea id="collectionNoteInput" class="search-box" rows="3" placeholder="প্রয়োজনে নোট লিখুন"></textarea>
     </div>`;
   const amountEl=document.getElementById('collectionAmountInput');
   const noteEl=document.getElementById('collectionNoteInput');
+  amountEl.value = collectionDraft.amount || '';
+  noteEl.value = collectionDraft.note || '';
   const sync=()=>{collectionDraft.amount=amountEl.value;collectionDraft.note=noteEl.value;nextBtn.disabled=!(Number(amountEl.value)>0);};
   amountEl.oninput=sync; noteEl.oninput=sync; sync();
   nextBtn.onclick=()=>{if(!(Number(collectionDraft.amount)>0)){showToast('জমার টাকার পরিমাণ দিন','error');return;}step=4;renderStep();};
@@ -1795,12 +1849,12 @@ function renderCollectionReviewStep(){
       <div class="invoice-head"><div class="invoice-shop">মেসার্স ধুনট সিড এন্ড এগ্রো ট্রেডার্স</div><div class="invoice-sub">কালেকশন রিভিউ</div></div>
       <div class="invoice-meta">
         <div><span>তারিখ</span><b>${getCurrentBanglaDate()}</b></div>
-        <div><span>এসপিও</span><b>${SPO_NAME}</b></div>
-        <div><span>রুট</span><b>${selectedRoute||''}</b></div>
-        <div><span>রিটেইলার</span><b>${selectedRetailer?.trader||selectedRetailer?.name||''}</b></div>
+        <div><span>এসপিও</span><b>${escapeHtml(SPO_NAME)}</b></div>
+        <div><span>রুট</span><b>${escapeHtml(selectedRoute)}</b></div>
+        <div><span>রিটেইলার</span><b>${escapeHtml(selectedRetailer?.trader || selectedRetailer?.name)}</b></div>
       </div>
       <div class="invoice-total-row"><span>জমার টাকা</span><span class="amt">৳${Number(collectionDraft.amount||0).toLocaleString('en-BD')}</span></div>
-      ${collectionDraft.note ? `<div style="padding:12px;border-top:1px dashed var(--line);font-size:13px;">নোট: ${String(collectionDraft.note).replace(/</g,'&lt;')}</div>` : ''}
+      ${collectionDraft.note ? `<div style="padding:12px;border-top:1px dashed var(--line);font-size:13px;">নোট: ${escapeHtml(collectionDraft.note)}</div>` : ''}
     </div>`;
 }
 
@@ -1814,7 +1868,10 @@ let halkhataExisting = {}; // retailerId -> আগে জমা দেওয়�
 function halkhataDocId(r){ return String((r && r.id) || '').replace(/[^A-Za-z0-9_\-]/g, '_'); }
 
 function halkhataBn(v){ return String(v).replace(/[0-9]/g, x=>'০১২৩৪৫৬৭৮৯'[Number(x)]); }
-function halkhataFmt(iso){ return iso ? halkhataBn(String(iso).split('-').reverse().join('/')) : ''; }
+function halkhataFmt(value){
+  const text = String(value ?? '');
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? halkhataBn(text.split('-').reverse().join('/')) : text;
+}
 
 function getHalkhataValidation(){
   const today = getLocalISODate();
@@ -1869,12 +1926,12 @@ function renderHalkhataStep(){
   const due = getSpoRetailerDue(r);
   const exNow = halkhataExisting[r.id];
   const exNote = (exNow && Array.isArray(exNow.dates) && exNow.dates.length)
-    ? `<div style="margin-top:8px;padding:8px 10px;background:#fff4dc;border-radius:8px;font-size:13px;color:#6b4300;">আগে জমা দেওয়া তারিখ: <b>${exNow.dates.map(halkhataFmt).join(' ও ')}</b> — নতুন তারিখ জমা দিলে এটা বদলে যাবে।</div>` : '';
+    ? `<div style="margin-top:8px;padding:8px 10px;background:#fff4dc;border-radius:8px;font-size:13px;color:#6b4300;">আগে জমা দেওয়া তারিখ: <b>${exNow.dates.map(date=>escapeHtml(halkhataFmt(date))).join(' ও ')}</b> — নতুন তারিখ জমা দিলে এটা বদলে যাবে।</div>` : '';
   mainArea.innerHTML = `
     <div class="panel">
       <div class="field-label">হালখাতার তারিখ জমা</div>
-      <div style="font-weight:700;margin-top:6px;font-size:16px;">${r.trader || r.name}</div>
-      <div style="font-size:13px;color:var(--ink-soft);margin-top:2px;">${r.name} · রুট: ${selectedRoute || ''}</div>
+      <div style="font-weight:700;margin-top:6px;font-size:16px;">${escapeHtml(r.trader || r.name)}</div>
+      <div style="font-size:13px;color:var(--ink-soft);margin-top:2px;">${escapeHtml(r.name)} · রুট: ${escapeHtml(selectedRoute)}</div>
       ${due === null ? '' : `<div style="font-size:13px;color:#000;font-weight:900;margin-top:4px;">বর্তমান বাকি: ৳${due.toLocaleString('en-BD')}</div>`}
       ${exNote}
     </div>
@@ -1885,10 +1942,10 @@ function renderHalkhataStep(){
         <button type="button" class="hk-day-btn ${halkhataDraft.days === 2 ? 'on' : ''}" id="hkDay2">২ দিন</button>
       </div>
       <div class="field-label" style="margin-top:14px;">${halkhataDraft.days === 2 ? '১ম দিনের তারিখ' : 'হালখাতার তারিখ'}</div>
-      <input type="date" class="hk-date-input" id="hkDate1" min="${today}" value="${halkhataDraft.d1 || ''}">
+      <input type="date" class="hk-date-input" id="hkDate1" min="${today}" value="${escapeHtml(halkhataDraft.d1)}">
       ${halkhataDraft.days === 2 ? `
       <div class="field-label" style="margin-top:12px;">২য় দিনের তারিখ</div>
-      <input type="date" class="hk-date-input" id="hkDate2" min="${today}" value="${halkhataDraft.d2 || ''}">` : ''}
+      <input type="date" class="hk-date-input" id="hkDate2" min="${today}" value="${escapeHtml(halkhataDraft.d2)}">` : ''}
       <div class="hk-msg" id="hkMsg"></div>
     </div>`;
   document.getElementById('hkDay1').onclick = ()=>{ halkhataDraft.days = 1; renderHalkhataStep(); };
@@ -1976,76 +2033,271 @@ async function submitCollection(){
   }
 }
 
-async function submitOrder(){
-  // একবার ক্লিক করার পর request শেষ না হওয়া পর্যন্ত দ্বিতীয়বার submit চলবে না।
-  if(orderSubmitInProgress) return;
-  orderSubmitInProgress = true;
-  const authUser=firebase.auth().currentUser;
-  if(!authUser){orderSubmitInProgress=false;showToast('Firebase লগইন নেই — আবার লগইন করুন','error');showLogin();return;}
-  if(authUser.uid!==SPO_ALLOWED_UID){orderSubmitInProgress=false;showToast('এই Firebase account এই SPO অ্যাপের জন্য অনুমোদিত নয়','error');await firebase.auth().signOut();return;}
-  if(!navigator.onLine){orderSubmitInProgress=false;showToast('ইন্টারনেট সংযোগ নেই — আবার চেষ্টা করুন','error');return;}
-  const items=Object.values(cart);
-  if(!items.length){orderSubmitInProgress=false;showToast('অন্তত একটি পণ্য যুক্ত করুন','error');return;}
-  const overItem=items.find(it=>getOverStockAmount(it.productName,it.cartonQty,it.pieceQty)>0);
-  if(overItem){orderSubmitInProgress=false;showToast(`"${overItem.productName}" স্টকের চেয়ে বেশি — ঠিক করে আবার চেষ্টা করুন`,'error');step=3;renderStep();return;}
+const orderStoragePrefix = 'sales-pending-order:' + firebaseConfig.projectId + ':';
+let orderInMemory = null;
+let sendingOrderSubmission = null;
 
-  nextBtn.disabled=true;
-  nextBtn.textContent='পাঠানো হচ্ছে…';
+function orderStorageKey(submission){
+  return orderStoragePrefix + submission.data.createdByUid + ':' + submission.data.orderSubmissionId;
+}
 
-  // Fullscreen loading overlay ব্যবহার করা হচ্ছে না; diagnosis সরাসরি দৃশ্যমান থাকবে।
-  let box=document.getElementById('orderSubmitStatusBox');
-  if(!box){
-    box=document.createElement('div');
-    box.id='orderSubmitStatusBox';
-    box.style.cssText='position:fixed;left:12px;right:12px;bottom:14px;z-index:100000;background:#fff;border:2px solid #d08a00;border-radius:12px;padding:14px;box-shadow:0 8px 30px rgba(0,0,0,.25);font-family:inherit;color:#222;';
-    document.body.appendChild(box);
-  }
-  box.innerHTML='<div style="font-size:16px;font-weight:800;">অর্ডার পাঠানো হচ্ছে…</div><div id="orderSubmitStatusText" style="margin-top:6px;font-size:13px;line-height:1.5;">Firebase-এর response-এর জন্য অপেক্ষা করছি।</div>';
-
-  let finished=false;
-  let timer5=null,timer12=null;
-  const cleanup=()=>{if(timer5)clearTimeout(timer5);if(timer12)clearTimeout(timer12);timer5=null;timer12=null;orderSubmitInProgress=false;nextBtn.disabled=false;nextBtn.textContent='অর্ডার সাবমিট করুন';};
-  const showDiag=(code,msg)=>{
-    cleanup();
-    let b=document.getElementById('orderSubmitStatusBox');
-    if(!b){b=document.createElement('div');b.id='orderSubmitStatusBox';b.style.cssText='position:fixed;left:12px;right:12px;bottom:14px;z-index:100000;background:#fff;border:2px solid #b42318;border-radius:12px;padding:14px;box-shadow:0 8px 30px rgba(0,0,0,.25);font-family:inherit;color:#222;';document.body.appendChild(b);}
-    const c=String(code||'unknown-error').replace(/</g,'&lt;');
-    const m=String(msg||'অজানা error').replace(/</g,'&lt;');
-    b.style.borderColor='#b42318';
-    b.innerHTML='<div style="font-size:17px;font-weight:800;color:#b42318;">অর্ডার পাঠানো যায়নি</div><div style="margin-top:7px;font-size:14px;line-height:1.6;"><b>Firebase error code:</b> '+c+'<br><b>কারণ:</b> '+m+'</div><button type="button" style="margin-top:10px;padding:9px 14px;border:0;border-radius:8px;background:#b42318;color:#fff;font-family:inherit;" onclick="this.parentElement.remove()">ঠিক আছে</button>';
-    console.error('ORDER SUBMIT DIAGNOSIS:',code,msg);
-  };
-
+function getPendingOrderSubmission(){
+  const uid = firebase.auth().currentUser?.uid;
+  if(!uid) return null;
+  if(sendingOrderSubmission?.data.createdByUid === uid) return sendingOrderSubmission;
+  let next = orderInMemory?.data.createdByUid === uid ? orderInMemory : null;
   try{
-    const isEdit=!!editingOrderId;
-    const oldOrder=isEdit?allOrders.find(o=>o.id===editingOrderId):null;
-    if(isEdit&&oldOrder&&oldOrder.createdByUid&&oldOrder.createdByUid!==authUser.uid){throw Object.assign(new Error('এই অর্ডারটি আপনার account-এর নয়।'),{code:'app/not-owner'});}
-    const ref=isEdit?db.collection('online_orders').doc(editingOrderId):db.collection('online_orders').doc();
-    const orderData={id:ref.id,date:getCurrentBanglaDate(),route:selectedRoute,retailerTrader:selectedRetailer.trader||'',retailerId:selectedRetailer.id||'',retailerName:selectedRetailer.name||'',items:items,status:'pending',createdAt:isEdit?(oldOrder?.createdAt||Date.now()):Date.now(),updatedAt:isEdit?Date.now():null,srName:SPO_NAME,createdByUid:authUser.uid};
+    const prefix = orderStoragePrefix + uid + ':';
+    for(let index = 0; index < localStorage.length; index++){
+      const key = localStorage.key(index);
+      if(!key?.startsWith(prefix)) continue;
+      let entry;
+      try{ entry = JSON.parse(localStorage.getItem(key)); }catch(e){ continue; }
+      if(entry?.data?.createdByUid !== uid || !entry.data.id || !entry.data.orderSubmissionId) continue;
+      if(!Array.isArray(entry.data.items) || !Number.isFinite(entry.startedAt)) continue;
+      if(!next || entry.startedAt < next.startedAt) next = entry;
+    }
+  }catch(e){ /* ব্রাউজার স্টোরেজ বন্ধ থাকলে খোলা ট্যাবের কপিটি ব্যবহার করি। */ }
+  return next;
+}
 
-    timer5=setTimeout(()=>{if(finished)return;const t=document.getElementById('orderSubmitStatusText');if(t)t.innerHTML='<b>⚠️ ৫ সেকেন্ড হয়ে গেছে।</b> Firebase এখনো response দেয়নি। আর একটু অপেক্ষা করছি…';nextBtn.textContent='Firebase response আসছে…';},5000);
-    timer12=setTimeout(()=>{if(finished)return;showDiag('app/order-write-timeout','Firebase-এ অর্ডার লেখার response ১২ সেকেন্ডেও আসেনি। Firestore Rules, Firebase connection অথবা network সমস্যা হতে পারে।');},12000);
-
-    console.log('ORDER SUBMIT START',{docId:ref.id,uid:authUser.uid});
-    await ref.set(orderData);
-    if(finished)return;
-    finished=true;
-    cleanup();
-    const b=document.getElementById('orderSubmitStatusBox');if(b)b.remove();
-    cart={};selectedRetailer=null;invalidProducts.clear();editingOrderId=null;
-    showSuccessPopup(isEdit?'অর্ডার আপডেট হয়েছে':'অর্ডার সাবমিট হয়েছে','অ্যাডমিনের কাছে নোটিফিকেশন চলে গেছে',()=>{step=0;renderStep();});
-  }catch(err){
-    if(finished)return;
-    finished=true;
-    const code=err&&err.code?String(err.code):'unknown-error';
-    let msg=err&&err.message?String(err.message):'অজানা Firebase error';
-    if(code==='permission-denied'||code==='app/permission-denied'||/permission-denied|missing or insufficient permissions|permission/i.test(msg))msg='Firestore Security Rules এই SPO account-কে online_orders-এ অর্ডার লেখার অনুমতি দিচ্ছে না।';
-    else if(code==='unauthenticated'||/unauthenticated/i.test(msg))msg='Firebase login session পাওয়া যাচ্ছে না। আবার লগইন করুন।';
-    showDiag(code,msg);
+function rememberOrderSubmission(submission){
+  try{
+    localStorage.setItem(orderStorageKey(submission), JSON.stringify(submission));
+  }catch(e){
+    orderInMemory = submission;
   }
 }
 
+function forgetOrderSubmission(submission){
+  const key = orderStorageKey(submission);
+  if(orderInMemory && orderStorageKey(orderInMemory) === key) orderInMemory = null;
+  try{ localStorage.removeItem(key); }catch(e){ /* স্টোরেজ ব্যবহার করা যায়নি। */ }
+}
+
+function orderEditVersion(order){
+  const items = Array.isArray(order.items) ? order.items : [];
+  return JSON.stringify([
+    order.orderSubmissionId ?? '', order.date ?? '', order.updatedAt ?? null,
+    order.route ?? '', order.retailerId ?? '', order.retailerTrader ?? '', order.retailerName ?? '',
+    items.map(item=>[item?.productName, item?.cartonQty || 0, item?.pieceQty || 0])
+  ]);
+}
+
+function firestoreOrderValue(value){
+  if(value === null) return { nullValue: null };
+  if(typeof value === 'string') return { stringValue: value };
+  if(typeof value === 'number') {
+    return Number.isSafeInteger(value) ? { integerValue: String(value) } : { doubleValue: value };
+  }
+  if(Array.isArray(value)) return { arrayValue: { values: value.map(firestoreOrderValue) } };
+  const fields = Object.fromEntries(Object.entries(value).map(([key, part])=>[key, firestoreOrderValue(part)]));
+  return { mapValue: { fields } };
+}
+
+function orderSendError(code, message){
+  return Object.assign(new Error(message), { code });
+}
+
+// নির্দিষ্ট আইডিতে কেবল নতুন ডকুমেন্ট তৈরি হয়। আবার পাঠালে সেই ডকুমেন্টের ওপর লেখা হয় না।
+async function createOnlineOrder(user, data){
+  const token = await user.getIdToken();
+  const project = encodeURIComponent(firebaseConfig.projectId);
+  const url = 'https://firestore.googleapis.com/v1/projects/' + project +
+    '/databases/(default)/documents/online_orders?documentId=' + encodeURIComponent(data.id);
+  const abort = new AbortController();
+  const timer = setTimeout(()=>abort.abort(), 25000);
+  let response;
+  try{
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type':'application/json', Authorization:'Bearer ' + token },
+      body: JSON.stringify(firestoreOrderValue(data).mapValue),
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error',
+      signal: abort.signal
+    });
+  }finally{
+    clearTimeout(timer);
+  }
+  if(response.ok) return;
+  if(response.status === 409){
+    const saved = await db.collection('online_orders').doc(data.id).get({ source:'server' });
+    if(saved.exists && !saved.metadata.hasPendingWrites && saved.data().createdByUid === user.uid) return;
+    throw orderSendError('order-unconfirmed', 'আগের পাঠানোর ফল এখনো নিশ্চিত করা যায়নি।');
+  }
+  const result = await response.json().catch(()=>({}));
+  throw orderSendError(result.error?.status || String(response.status), 'Firebase অর্ডারটি গ্রহণ করেনি।');
+}
+
+async function updatePendingOnlineOrder(submission){
+  const { data, version } = submission;
+  const ref = db.collection('online_orders').doc(data.id);
+  await db.runTransaction(async transaction=>{
+    const current = (await transaction.get(ref)).data();
+    if(!current || current.createdByUid !== data.createdByUid){
+      throw orderSendError('order-changed', 'অর্ডারটি পাওয়া যায়নি। কার্যক্রম থেকে সর্বশেষ তথ্য দেখুন।');
+    }
+    if(current.orderSubmissionId === data.orderSubmissionId) return;
+    if(current.status !== 'pending' || orderEditVersion(current) !== version){
+      throw orderSendError('order-changed', 'অর্ডারের তথ্য বা অবস্থা বদলেছে। কার্যক্রম থেকে আবার খুলুন।');
+    }
+    transaction.update(ref, data);
+  });
+}
+
+function updateOrderReviewButton(){
+  if(flowMode !== 'order' || step !== 4) return;
+  const pending = getPendingOrderSubmission();
+  // যাচাই চলাকালে রিভিউতে পাঠানো খসড়াটির পরিমাণ স্থির রাখি।
+  backBtn.disabled = !!pending;
+  nextBtn.disabled = !!sendingOrderSubmission;
+  nextBtn.textContent = sendingOrderSubmission ? 'অর্ডার যাচাই হচ্ছে…'
+    : pending ? 'একই অর্ডারের জন্য আবার চেষ্টা করুন'
+    : editingOrderId ? 'অর্ডার আপডেট করুন' : 'অর্ডার সাবমিট করুন';
+}
+
+function showOrderSendStatus(title, message, canRetry = false){
+  let box = document.getElementById('orderSubmitStatusBox');
+  if(!box){
+    box = document.createElement('div');
+    box.id = 'orderSubmitStatusBox';
+    box.setAttribute('role', 'status');
+    box.style.cssText = 'position:fixed;left:12px;right:12px;bottom:65px;z-index:100000;background:#fff;border:2px solid #d08a00;border-radius:12px;padding:14px;box-shadow:0 8px 30px rgba(0,0,0,.25);font-family:inherit;color:#222;';
+    document.body.appendChild(box);
+  }
+  box.innerHTML = `<div style="font-size:16px;font-weight:800;">${escapeHtml(title)}</div>
+    <div style="margin-top:6px;font-size:13px;line-height:1.5;">${escapeHtml(message)}</div>
+    ${canRetry ? '<button type="button" class="btn btn-primary" data-order-retry>আবার যাচাই করুন</button>' : ''}
+    <button type="button" class="btn" data-order-dismiss>ঠিক আছে</button>`;
+  const retry = box.querySelector('[data-order-retry]');
+  if(retry) retry.onclick = resumePendingOrder;
+  box.querySelector('[data-order-dismiss]').onclick = ()=>box.remove();
+}
+
+function resumePendingOrder(){
+  const pending = getPendingOrderSubmission();
+  if(!pending) return;
+  if(sendingOrderSubmission){
+    showOrderSendStatus('একই অর্ডারের ফল যাচাই হচ্ছে', 'Firebase-এর উত্তর আসা পর্যন্ত অপেক্ষা করুন।');
+    return;
+  }
+  if(!navigator.onLine){
+    showOrderSendStatus('অর্ডার অপেক্ষায় আছে', 'ইন্টারনেট ফিরলে একই আইডিতে আবার চেষ্টা হবে।');
+    return;
+  }
+  return sendOrderSubmission(pending);
+}
+
+window.addEventListener('online', ()=>{ if(!sendingOrderSubmission) resumePendingOrder(); });
+window.addEventListener('storage', event=>{
+  if(step === 0 && appLoggedIn && event.key?.startsWith(orderStoragePrefix)) renderDashboard();
+});
+
+async function sendOrderSubmission(submission){
+  const user = firebase.auth().currentUser;
+  if(!user || user.uid !== SPO_ALLOWED_UID || user.uid !== submission.data.createdByUid || sendingOrderSubmission) return;
+  sendingOrderSubmission = submission;
+  updateOrderReviewButton();
+  showOrderSendStatus('অর্ডার যাচাই হচ্ছে', 'Firebase-এর নিশ্চিত উত্তর আসা পর্যন্ত অপেক্ষা করুন।');
+  const slow = setTimeout(()=>{
+    if(firebase.auth().currentUser?.uid === user.uid){
+      showOrderSendStatus('অর্ডারের ফল এখনো নিশ্চিত হয়নি', 'সংযোগ ধীর। একই অর্ডার আইডি ধরে যাচাই চলছে।');
+    }
+  }, 12000);
+
+  try{
+    if(submission.isEdit) await updatePendingOnlineOrder(submission);
+    else await createOnlineOrder(user, submission.data);
+    forgetOrderSubmission(submission);
+    document.getElementById('orderSubmitStatusBox')?.remove();
+    if(firebase.auth().currentUser?.uid !== user.uid) return;
+    const title = submission.isEdit ? 'অর্ডার আপডেট হয়েছে' : 'অর্ডার সাবমিট হয়েছে';
+    if(flowMode === 'order' && step !== 0){
+      goHome();
+      showSuccessPopup(title, 'অর্ডারটি আপনার কার্যক্রমে দেখা যাবে।');
+    }else{
+      showToast(title, 'ok');
+    }
+  }catch(error){
+    if(firebase.auth().currentUser?.uid !== user.uid) return;
+    if(error.code === 'order-changed'){
+      forgetOrderSubmission(submission);
+      if(flowMode === 'order' && step !== 0) goHome();
+      showOrderSendStatus('অর্ডার হালনাগাদ হয়নি', error.message);
+    }else{
+      const denied = error.code === 'PERMISSION_DENIED' || error.code === 'permission-denied';
+      const message = denied
+        ? 'Firebase অনুমতি দেয়নি। অ্যাডমিনকে জানান। অর্ডারের আইডি এই ব্রাউজারে রাখা হয়েছে।'
+        : 'একই অর্ডার আইডি রাখা হয়েছে। সংযোগ ঠিক হলে এখান থেকে আবার যাচাই করুন।';
+      showOrderSendStatus('অর্ডারের ফল নিশ্চিত হয়নি', message, true);
+      console.error('Order submission:', error.code || error.name);
+    }
+  }finally{
+    clearTimeout(slow);
+    sendingOrderSubmission = null;
+    if(firebase.auth().currentUser?.uid === user.uid){
+      if(step === 0) renderDashboard();
+      else updateOrderReviewButton();
+    }
+  }
+}
+
+async function submitOrder(){
+  if(orderSubmitInProgress || sendingOrderSubmission) return;
+  const user = firebase.auth().currentUser;
+  if(!user || user.uid !== SPO_ALLOWED_UID){
+    showToast('SPO অ্যাকাউন্ট দিয়ে আবার লগইন করুন।', 'error');
+    return;
+  }
+  if(getPendingOrderSubmission()) return resumePendingOrder();
+  if(!navigator.onLine){ showToast('ইন্টারনেট সংযোগ নেই — আবার চেষ্টা করুন।', 'error'); return; }
+  if(!selectedRetailer){ showToast('রিটেইলার বেছে নিন।', 'error'); return; }
+  const items = Object.values(cart);
+  if(!items.length || items.length > 100){
+    showToast('একটি অর্ডারে ১ থেকে ১০০টি পণ্য দিন।', 'error');
+    return;
+  }
+  const overItem = items.find(it=>getOverStockAmount(it.productName,it.cartonQty,it.pieceQty)>0);
+  if(overItem){
+    showToast(`"${overItem.productName}" স্টকের চেয়ে বেশি — ঠিক করে আবার চেষ্টা করুন`, 'error');
+    step=3;
+    renderStep();
+    return;
+  }
+
+  const isEdit = !!editingOrderId;
+  const oldOrder = isEdit ? allOrders.find(order=>order.id===editingOrderId && order.createdByUid===user.uid) : null;
+  if(isEdit && (!oldOrder || !editingOrderRevision)){
+    showToast('কার্যক্রম থেকে অর্ডারটি আবার খুলুন।', 'error');
+    return;
+  }
+  const orders = db.collection('online_orders');
+  const startedAt = Date.now();
+  const submissionId = orders.doc().id;
+  const data = {
+    id: editingOrderId || submissionId,
+    orderSubmissionId: submissionId,
+    date: getCurrentBanglaDate(),
+    route: selectedRoute || '',
+    retailerTrader: selectedRetailer.trader || '',
+    retailerId: selectedRetailer.id || '',
+    retailerName: selectedRetailer.name || '',
+    items: items.map(it=>({ productName: it.productName, cartonQty: it.cartonQty || 0, pieceQty: it.pieceQty || 0 })),
+    status: 'pending',
+    createdAt: oldOrder?.createdAt || startedAt,
+    updatedAt: isEdit ? startedAt : null,
+    srName: SPO_NAME,
+    createdByUid: user.uid
+  };
+  const submission = { data, startedAt, isEdit, version: editingOrderRevision };
+  rememberOrderSubmission(submission);
+  return sendOrderSubmission(submission);
+}
+
 function showLogin(){
+  document.getElementById('orderSubmitStatusBox')?.remove();
   document.getElementById('appRoot').style.display = 'none';
   document.getElementById('loginOverlay').style.display = 'flex';
   document.getElementById('loginPass').value = '';
@@ -2088,9 +2340,9 @@ async function attemptLogin(){
 
     const diagnosis = messageMap[code] || (err && err.message ? String(err.message) : 'অজানা Firebase login error হয়েছে।');
     const errorBox = document.getElementById('loginError');
-    errorBox.innerHTML = '<strong>লগইন করা যায়নি</strong><br>' + diagnosis +
+    errorBox.innerHTML = '<strong>লগইন করা যায়নি</strong><br>' + escapeHtml(diagnosis) +
       '<div style="margin-top:7px;font-size:12px;opacity:.9;word-break:break-word;">Firebase error code: <b>' +
-      code.replace(/[<>&\"']/g, '') + '</b></div>';
+      escapeHtml(code) + '</b></div>';
     errorBox.style.display = 'block';
   }finally{
     btn.disabled = false;
