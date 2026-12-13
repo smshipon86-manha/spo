@@ -414,6 +414,10 @@
     color:var(--ink-soft);
   }
   .activity-row.expanded .activity-detail{display:block;}
+  .activity-totals{margin-top:8px;font-weight:800;color:var(--navy);}
+  .activity-price-context{font-size:11px;font-weight:500;color:var(--ink-soft);}
+  .activity-more{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--ink-soft);}
+  .activity-more .btn{flex:0 0 auto;padding:8px 14px;font-size:14px;}
   .stock-error{
     font-size:12px;
     color:var(--stamp);
@@ -857,6 +861,8 @@ let selectedRetailer = null;
 let cart = {};            // productName -> {productName, cartonQty, pieceQty}
 let productSearch = '';
 let invalidProducts = new Set();
+const ACTIVITY_PAGE_SIZE = 50;
+let activityVisibleLimit = ACTIVITY_PAGE_SIZE;
 let expandedActivityId = null;
 let collectionDraft = { amount: '', note: '' };
 let editingOrderId = null; // pending থাকা কোনো অর্ডার এডিট করা হলে তার Firestore আইডি এখানে থাকে
@@ -1375,20 +1381,18 @@ function renderDashboard(){
   }
   renderDashboardStats();
   const datePicker = document.getElementById('activityDatePicker');
-  const todayBtn = document.getElementById('activityTodayBtn');
-  if(datePicker){
-    datePicker.addEventListener('change', ()=>{
-      dashboardDate = datePicker.value || getLocalISODate();
-      renderActivityList();
-    });
+  datePicker.addEventListener('change', ()=>selectActivityDate(datePicker.value || getLocalISODate()));
+  document.getElementById('activityTodayBtn').addEventListener('click', ()=>selectActivityDate(getLocalISODate()));
+  renderActivityList();
+}
+
+function selectActivityDate(date){
+  if(dashboardDate !== date){
+    dashboardDate = date;
+    activityVisibleLimit = ACTIVITY_PAGE_SIZE;
+    expandedActivityId = null;
   }
-  if(todayBtn){
-    todayBtn.addEventListener('click', ()=>{
-      dashboardDate = getLocalISODate();
-      if(datePicker) datePicker.value = dashboardDate;
-      renderActivityList();
-    });
-  }
+  document.getElementById('activityDatePicker').value = date;
   renderActivityList();
 }
 
@@ -1409,13 +1413,6 @@ function renderDashboardStats(){
         <div class="note">${s.dayCollectionCount.toLocaleString('bn-BD')}টি এন্ট্রি</div>
       </div>
     </div>${updNote ? `<div style="font-size:11px;color:var(--ink-soft);text-align:right;margin:-6px 2px 10px;">${escapeHtml(updNote)}</div>` : ''}`;
-  const lbl = document.getElementById('activityLabel');
-  if(lbl){
-    const selected = parseBanglaOrISODate(dashboardDate || getLocalISODate());
-    lbl.textContent = selected
-      ? `${toBnDigits(selected.getDate())}-${toBnDigits(selected.getMonth()+1)}-${toBnDigits(selected.getFullYear())} তারিখের কার্যক্রম (আপনার পাঠানো)`
-      : 'নির্বাচিত তারিখের কার্যক্রম (আপনার পাঠানো)';
-  }
 }
 
 function toBnDigits(value){
@@ -1442,7 +1439,7 @@ function getMyActivity(){
     const d = parseBanglaOrISODate(item.date || '');
     return d && toLocalISODate(d) === dashboardDate;
   });
-  return filtered.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)).slice(0, 50);
+  return filtered.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
 }
 
 function statusMeta(status, type){
@@ -1453,16 +1450,48 @@ function statusMeta(status, type){
   return {cls:'pending', label:'⏳ পেন্ডিং'};
 }
 
-function getOrderGrandTotal(order){
-  // SPO কার্যক্রমে 'মোট দাম' = MRP থেকে ১৬% বাদ দেওয়ার পরের সম্ভাব্য দাম।
-  const mrpTotal = (order.items||[]).reduce((sum,it)=>{
-    const prod = products.find(p=>p.name===it.productName);
-    if(!prod) return sum;
-    const cartonPrice = Number(prod.price||0)||0;
-    const piecePrice = Number(prod.piecePrice||0)||getPiecePrice(prod);
-    return sum + (Number(it.cartonQty||0)*cartonPrice) + (Number(it.pieceQty||0)*piecePrice);
-  },0);
-  return Math.round(mrpTotal * 0.84);
+function getActivityLineMrp(item){
+  const cartonQty = Number(item.cartonQty ?? 0);
+  const pieceQty = Number(item.pieceQty ?? 0);
+  if(![cartonQty, pieceQty].every(quantity=>Number.isFinite(quantity) && quantity >= 0)) return null;
+
+  const product = products.find(p=>p?.name === item.productName);
+  const cartonPrice = Number(product?.price || product?.cartonPrice || 0);
+  const storedPiecePrice = Number(product?.piecePrice || 0);
+  const piecePrice = Number.isFinite(storedPiecePrice) && storedPiecePrice > 0
+    ? storedPiecePrice
+    : getPiecePrice({ ...product, price: cartonPrice });
+  if(cartonQty > 0 && (!Number.isFinite(cartonPrice) || cartonPrice <= 0)) return null;
+  if(pieceQty > 0 && (!Number.isFinite(piecePrice) || piecePrice <= 0)) return null;
+
+  const mrp = (cartonQty ? cartonQty * cartonPrice : 0) + (pieceQty ? pieceQty * piecePrice : 0);
+  return Number.isFinite(mrp) ? mrp : null;
+}
+
+function orderActivityDetails(order){
+  let mrpTotal = 0;
+  let missingPrice = false;
+  const lines = order.items.map(item=>{
+    const amounts = [];
+    if(item.cartonQty) amounts.push(item.cartonQty + ' কার্টুন');
+    if(item.pieceQty) amounts.push(item.pieceQty + ' পিস');
+    const description = escapeHtml((item.productName ?? '') + ' — ' + amounts.join(' + '));
+    const mrp = getActivityLineMrp(item);
+    if(mrp === null){
+      missingPrice = true;
+      return description + ' · বর্তমান দাম পাওয়া যায়নি';
+    }
+    mrpTotal += mrp;
+    return description;
+  }).join('<br/>');
+  const hasTotal = order.items.length > 0 && !missingPrice && Number.isFinite(mrpTotal);
+  const mrpText = hasTotal ? '৳' + mrpTotal.toLocaleString('en-BD', {maximumFractionDigits: 2}) : 'পাওয়া যায়নি';
+  const discountText = hasTotal ? '৳' + Math.round(mrpTotal * 0.84).toLocaleString('en-BD') : 'পাওয়া যায়নি';
+  return `${lines}<div class="activity-totals">
+    <div class="activity-price-context">বর্তমান পণ্যমূল্যে হিসাব</div>
+    <div>মোট MRP ${mrpText}</div>
+    <div>১৬% ছাড়ের পর আনুমানিক দাম ${discountText}</div>
+  </div>`;
 }
 
 function toggleActivity(id){
@@ -1520,30 +1549,27 @@ function collectionActivityDetails(item){
   return requested + approved + note;
 }
 
-function renderActivityList(){
+function renderActivityList(loadHistory = true){
   const listEl = document.getElementById('activityList');
   if(!listEl) return;
-  maybeLoadActivityDay();
+  if(loadHistory) maybeLoadActivityDay();
+  const selected = parseBanglaOrISODate(dashboardDate);
+  document.getElementById('activityLabel').textContent = selected
+    ? `${toBnDigits(selected.getDate())}-${toBnDigits(selected.getMonth()+1)}-${toBnDigits(selected.getFullYear())} তারিখের কার্যক্রম (আপনার পাঠানো)`
+    : 'নির্বাচিত তারিখের কার্যক্রম (আপনার পাঠানো)';
   const items = getMyActivity();
   if(items.length===0){
     listEl.innerHTML = activityDayLoading ? `<div class="empty-state">লোড হচ্ছে…</div>` : `<div class="empty-state">এই তারিখে কোনো অর্ডার বা কালেকশন পাঠানো হয়নি।</div>`;
     return;
   }
-  listEl.innerHTML = items.map(item=>{
+  const visibleItems = items.slice(0, activityVisibleLimit);
+  listEl.innerHTML = visibleItems.map(item=>{
     const st = statusMeta(item.status, item.type);
-    const orderTotal = item.type==='order' ? getOrderGrandTotal(item) : 0;
-    const orderLines = item.type==='order' ? item.items.map(it=>{
-      const amounts = [];
-      if(it.cartonQty) amounts.push(it.cartonQty + ' কার্টুন');
-      if(it.pieceQty) amounts.push(it.pieceQty + ' পিস');
-      return escapeHtml((it.productName ?? '') + ' — ' + amounts.join(' + '));
-    }).join('<br/>') : '';
-    const detail = item.type==='order'
-      ? `${orderLines}<div style="margin-top:8px;font-weight:800;color:var(--navy);">মোট দাম MRP = ৳${(Math.round(orderTotal/0.84)).toLocaleString('en-BD')}<br/><span style="display:inline-block;margin-top:3px;">ডিসকাউন্ট দাম = ৳${orderTotal.toLocaleString('en-BD')} (১৬% বাদে)</span></div>`
-      : collectionActivityDetails(item);
-    const canEdit = item.type==='order' && st.cls==='pending';
+    const expanded = expandedActivityId === item.type + ':' + item.id;
+    const detail = expanded ? (item.type==='order' ? orderActivityDetails(item) : collectionActivityDetails(item)) : '';
+    const canEdit = expanded && item.type==='order' && st.cls==='pending';
     return `
-      <div class="activity-row ${expandedActivityId===item.type+':'+item.id ? 'expanded' : ''}">
+      <div class="activity-row ${expanded ? 'expanded' : ''}">
         <div class="a-top">
           <div>
             <div class="a-name">${escapeHtml(item.retailerLabel)}</div>
@@ -1555,7 +1581,7 @@ function renderActivityList(){
       </div>`;
   }).join('');
   listEl.querySelectorAll('.activity-row').forEach((row, index)=>{
-    const item = items[index];
+    const item = visibleItems[index];
     row.addEventListener('click', ()=>toggleActivity(item.type + ':' + item.id));
     const edit = row.querySelector('.activity-edit');
     if(edit) edit.addEventListener('click', event=>{
@@ -1563,6 +1589,18 @@ function renderActivityList(){
       editOrder(item.id);
     });
   });
+  if(visibleItems.length < items.length){
+    listEl.insertAdjacentHTML('beforeend', `
+      <div class="activity-more">
+        <span>লোড হওয়া ${toBnDigits(items.length)}টির মধ্যে ${toBnDigits(visibleItems.length)}টি দেখানো হয়েছে</span>
+        <button type="button" class="btn btn-secondary activity-show-more">আরও দেখুন</button>
+      </div>`);
+    listEl.querySelector('.activity-show-more').onclick = ()=>{
+      // ইতিমধ্যে লোড হওয়া তালিকা থেকেই পরের সারিগুলো দেখাই।
+      activityVisibleLimit += ACTIVITY_PAGE_SIZE;
+      renderActivityList(false);
+    };
+  }
 }
 
 function renderRouteStep(){
