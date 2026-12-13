@@ -424,6 +424,9 @@
     margin-top:6px;
     font-weight:600;
   }
+  .inactive-draft{margin-bottom:10px;padding:8px 12px;background:var(--stamp-soft);border-radius:8px;font-size:13px;}
+  .inactive-draft-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;}
+  .inactive-draft-row .btn{flex:0 0 auto;padding:6px 10px;font-size:13px;}
 
   .search-box{
     width:100%;
@@ -1684,6 +1687,7 @@ function renderProductStep(){
         <input class="search-box" id="prodSearch" placeholder="পণ্যের নাম লিখুন (যেমন: A লিখলে A দিয়ে শুরু পণ্য দেখাবে)…" />
         <div id="invalidProductsWarning"></div>
       </div>
+      <div id="inactiveDraftProducts"></div>
       <div id="prodListContainer"></div>
     </div>`;
 
@@ -1697,11 +1701,45 @@ function renderProductStep(){
   renderProductListOnly();
 }
 
+function getInactiveNewOrderItems(){
+  if(editingOrderId) return [];
+  const inactiveNames = new Set(products.filter(product => product.active === false).map(product => product.name));
+  return Object.values(cart).filter(item => inactiveNames.has(item.productName));
+}
+
+function renderInactiveDraftItems(items){
+  const container = document.getElementById('inactiveDraftProducts');
+  if(!items.length){
+    container.textContent = '';
+    return;
+  }
+  container.innerHTML = `
+    <div class="inactive-draft">
+      <div>নতুন অর্ডার চালাতে খসড়া থেকে এই নিষ্ক্রিয় পণ্যগুলো সরান।</div>
+      ${items.map(item => `
+        <div class="inactive-draft-row">
+          <span>${escapeHtml(item.productName)}</span>
+          <button type="button" class="btn btn-secondary" data-remove-inactive-product="${escapeHtml(item.productName)}"
+            aria-label="${escapeHtml(item.productName)} সরান">সরান</button>
+        </div>`).join('')}
+    </div>`;
+  container.querySelectorAll('[data-remove-inactive-product]').forEach(button => {
+    button.onclick = () => {
+      const name = button.dataset.removeInactiveProduct;
+      delete cart[name];
+      invalidProducts.delete(name);
+      renderProductListOnly();
+    };
+  });
+}
+
 function updateNextBtnForProducts(){
   const cnt = Object.keys(cart).length;
+  const inactiveItems = getInactiveNewOrderItems();
   nextBtn.textContent = cnt>0 ? `রিভিউ (${cnt})` : 'রিভিউ';
-  nextBtn.disabled = cnt===0 || invalidProducts.size>0;
+  nextBtn.disabled = cnt===0 || invalidProducts.size>0 || inactiveItems.length>0;
   nextBtn.onclick = ()=>{ step=4; renderStep(); };
+  renderInactiveDraftItems(inactiveItems);
 
   // সার্চ করে অন্য পণ্য দেখতে গেলে আগে যোগ করা কোনো "স্টকের চেয়ে বেশি"
   // পণ্য তালিকার বাইরে চলে যেতে পারে — তখন সেটা চোখে না পড়ায় "রিভিউ"
@@ -1719,7 +1757,7 @@ function updateNextBtnForProducts(){
 }
 
 function renderProductListOnly(){
-  const inStock = products.filter(p=>getAvailableStockQty(p.name) > 0);
+  const inStock = products.filter(p => (editingOrderId || p.active !== false) && getAvailableStockQty(p.name) > 0);
   const q = productSearch.trim().toLowerCase();
   const filtered = q ? inStock.filter(p=>p.name.toLowerCase().startsWith(q)) : inStock;
 
@@ -1786,6 +1824,11 @@ function renderProductListOnly(){
 }
 
 function renderReviewStep(){
+  if(getInactiveNewOrderItems().length && !sendingOrderSubmission && !getPendingOrderSubmission()){
+    step = 3;
+    renderStep();
+    return;
+  }
   bottomBar.style.display = 'flex';
   backBtn.onclick = ()=>{ step=3; renderStep(); };
   nextBtn.className = 'btn btn-primary ok';
@@ -1901,7 +1944,7 @@ function renderCollectionReviewStep(){
 function halkhataEnabled(){ return !(appSettings && appSettings.halkhataEnabled === false); }
 
 let halkhataDraft = { retailerId: null, days: 1, d1: '', d2: '' };
-let halkhataExisting = {}; // retailerId -> আগে জমা দেওয়া ডকুমেন্ট (বা null)
+let halkhataRead = null;
 
 function halkhataDocId(r){ return String((r && r.id) || '').replace(/[^A-Za-z0-9_\-]/g, '_'); }
 
@@ -1911,7 +1954,31 @@ function halkhataFmt(value){
   return /^\d{4}-\d{2}-\d{2}$/.test(text) ? halkhataBn(text.split('-').reverse().join('/')) : text;
 }
 
+function isCurrentHalkhata(read){
+  return halkhataRead === read && flowMode === 'halkhata' && step === 3 && selectedRetailer?.id === read.retailerId;
+}
+
+async function loadHalkhataDates(retailer){
+  const read = { retailerId: retailer.id, status: 'loading', data: null, conflict: false };
+  halkhataRead = read;
+  try{
+    const snapshot = await db.collection('halkhata_dates').doc(halkhataDocId(retailer)).get({ source:'server' });
+    if(snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) throw new Error('Halkhata server read is pending');
+    read.data = snapshot.exists ? snapshot.data() : null;
+    read.status = 'ready';
+    if(halkhataRead === read && halkhataDraft.retailerId === retailer.id && !halkhataDraft.d1 && !halkhataDraft.d2){
+      const dates = Array.isArray(read.data?.dates) ? read.data.dates : [];
+      halkhataDraft = { retailerId: retailer.id, days: dates.length === 2 ? 2 : 1, d1: dates[0] || '', d2: dates[1] || '' };
+    }
+  }catch(error){
+    read.status = 'error';
+    console.error('Halkhata date read failed:', error);
+  }
+  if(isCurrentHalkhata(read)) renderHalkhataStep();
+}
+
 function getHalkhataValidation(){
+  if(halkhataRead?.status !== 'ready' || halkhataRead.retailerId !== halkhataDraft.retailerId) return { ok:false, msg:'' };
   const today = getLocalISODate();
   const d1 = halkhataDraft.d1, d2 = halkhataDraft.d2;
   if(!d1) return { ok:false, msg:'' };
@@ -1935,36 +2002,28 @@ function renderHalkhataStep(){
   const r = selectedRetailer;
   if(!r){ step = 2; return renderStep(); }
   bottomBar.style.display = 'flex';
+  backBtn.disabled = orderSubmitInProgress;
   backBtn.onclick = ()=>{ step = 2; renderStep(); };
   nextBtn.className = 'btn btn-primary';
-  nextBtn.textContent = 'হালখাতার তারিখ জমা দিন';
   nextBtn.onclick = submitHalkhata;
 
-  const ex = halkhataExisting[r.id];
-  // রিটেইলার বদলালে খসড়া নতুন করে শুরু হয়; আগে জমা দেওয়া তারিখ থাকলে সেটা আগে থেকে বসানো থাকে
-  if(halkhataDraft.retailerId !== r.id){
-    const exDates = (ex && Array.isArray(ex.dates)) ? ex.dates : [];
-    halkhataDraft = { retailerId: r.id, days: exDates.length === 2 ? 2 : 1, d1: exDates[0] || '', d2: exDates[1] || '' };
+  if(halkhataDraft.retailerId !== r.id || halkhataRead?.retailerId !== r.id){
+    halkhataDraft = { retailerId: r.id, days: 1, d1: '', d2: '' };
+    loadHalkhataDates(r);
   }
-  // আগে জমা দেওয়া তারিখ এখনো আনা না হলে একবার আনা হয় (শুধু ১টা ডকুমেন্ট পড়া)
-  if(ex === undefined){
-    halkhataExisting[r.id] = null;
-    db.collection('halkhata_dates').doc(halkhataDocId(r)).get().then(doc=>{
-      halkhataExisting[r.id] = doc.exists ? doc.data() : null;
-      if(doc.exists && step === 3 && flowMode === 'halkhata' && selectedRetailer && selectedRetailer.id === r.id
-         && !halkhataDraft.d1 && !halkhataDraft.d2){
-        const dts = Array.isArray(doc.data().dates) ? doc.data().dates : [];
-        halkhataDraft = { retailerId: r.id, days: dts.length === 2 ? 2 : 1, d1: dts[0] || '', d2: dts[1] || '' };
-      }
-      if(step === 3 && flowMode === 'halkhata' && selectedRetailer && selectedRetailer.id === r.id) renderHalkhataStep();
-    }).catch(e=>console.error('halkhata read error:', e));
-  }
+  const read = halkhataRead;
+  nextBtn.textContent = orderSubmitInProgress ? 'পাঠানো হচ্ছে…' :
+    read.conflict ? 'সর্বশেষ দেখে আবার জমা দিন' : 'হালখাতার তারিখ জমা দিন';
 
   const today = getLocalISODate();
   const due = getSpoRetailerDue(r);
-  const exNow = halkhataExisting[r.id];
-  const exNote = (exNow && Array.isArray(exNow.dates) && exNow.dates.length)
-    ? `<div style="margin-top:8px;padding:8px 10px;background:#fff4dc;border-radius:8px;font-size:13px;color:#6b4300;">আগে জমা দেওয়া তারিখ: <b>${exNow.dates.map(date=>escapeHtml(halkhataFmt(date))).join(' ও ')}</b> — নতুন তারিখ জমা দিলে এটা বদলে যাবে।</div>` : '';
+  const savedDates = Array.isArray(read.data?.dates) ? read.data.dates : [];
+  const saved = savedDates.length ? savedDates.map(date=>escapeHtml(halkhataFmt(date))).join(' ও ') : 'সার্ভারে জমা তারিখ পাওয়া যায়নি।';
+  const exNote = read.status === 'loading' ? '<p role="status">সর্বশেষ তারিখ পড়া হচ্ছে…</p>' :
+    read.status === 'error' ? '<p role="status">সর্বশেষ তারিখ পড়া যায়নি। <button type="button" class="hk-day-btn" id="hkRetryRead">আবার পড়ুন</button></p>' :
+    (savedDates.length || read.conflict) ? `<div id="hkSavedDates" role="status" style="margin-top:8px;padding:8px 10px;background:#fff4dc;border-radius:8px;font-size:13px;color:#6b4300;">
+      ${read.conflict ? 'অন্য ডিভাইসে তথ্য বদলেছে। সর্বশেষ জমা' : 'আগে জমা দেওয়া তারিখ'} <b>${saved}</b></div>` : '';
+  const disabled = (read.status !== 'ready' || orderSubmitInProgress) ? ' disabled' : '';
   mainArea.innerHTML = `
     <div class="panel">
       <div class="field-label">হালখাতার তারিখ জমা</div>
@@ -1976,16 +2035,20 @@ function renderHalkhataStep(){
     <div class="panel" style="margin-top:12px;">
       <div class="field-label">হালখাতা কয় দিন?</div>
       <div class="hk-day-row">
-        <button type="button" class="hk-day-btn ${halkhataDraft.days === 1 ? 'on' : ''}" id="hkDay1">১ দিন</button>
-        <button type="button" class="hk-day-btn ${halkhataDraft.days === 2 ? 'on' : ''}" id="hkDay2">২ দিন</button>
+        <button type="button" class="hk-day-btn ${halkhataDraft.days === 1 ? 'on' : ''}" id="hkDay1"${disabled}>১ দিন</button>
+        <button type="button" class="hk-day-btn ${halkhataDraft.days === 2 ? 'on' : ''}" id="hkDay2"${disabled}>২ দিন</button>
       </div>
       <div class="field-label" style="margin-top:14px;">${halkhataDraft.days === 2 ? '১ম দিনের তারিখ' : 'হালখাতার তারিখ'}</div>
-      <input type="date" class="hk-date-input" id="hkDate1" min="${today}" value="${escapeHtml(halkhataDraft.d1)}">
+      <input type="date" class="hk-date-input" id="hkDate1" min="${today}" value="${escapeHtml(halkhataDraft.d1)}"${disabled}>
       ${halkhataDraft.days === 2 ? `
       <div class="field-label" style="margin-top:12px;">২য় দিনের তারিখ</div>
-      <input type="date" class="hk-date-input" id="hkDate2" min="${today}" value="${escapeHtml(halkhataDraft.d2)}">` : ''}
+      <input type="date" class="hk-date-input" id="hkDate2" min="${today}" value="${escapeHtml(halkhataDraft.d2)}"${disabled}>` : ''}
       <div class="hk-msg" id="hkMsg"></div>
     </div>`;
+  document.getElementById('hkRetryRead')?.addEventListener('click', ()=>{
+    loadHalkhataDates(r);
+    renderHalkhataStep();
+  });
   document.getElementById('hkDay1').onclick = ()=>{ halkhataDraft.days = 1; renderHalkhataStep(); };
   document.getElementById('hkDay2').onclick = ()=>{ halkhataDraft.days = 2; renderHalkhataStep(); };
   document.getElementById('hkDate1').addEventListener('change', e=>{ halkhataDraft.d1 = e.target.value || ''; updateHalkhataValidity(); });
@@ -1994,50 +2057,82 @@ function renderHalkhataStep(){
   updateHalkhataValidity();
 }
 
+function halkhataRevision(data){
+  return data ? JSON.stringify([data.revision ?? null, data.submittedAt ?? null, data.dates ?? null]) : null;
+}
+
 async function submitHalkhata(){
   if(orderSubmitInProgress) return;
-  orderSubmitInProgress = true;
   const authUser = firebase.auth().currentUser;
-  if(!authUser){orderSubmitInProgress=false;showToast('Firebase লগইন নেই — আবার লগইন করুন','error');showLogin();return;}
-  if(authUser.uid!==SPO_ALLOWED_UID){orderSubmitInProgress=false;showToast('এই Firebase account এই SPO অ্যাপের জন্য অনুমোদিত নয়','error');await firebase.auth().signOut();return;}
-  if(!navigator.onLine){orderSubmitInProgress=false;showToast('ইন্টারনেট সংযোগ নেই — নেট এলে আবার চেষ্টা করুন','error');return;}
-  if(!halkhataEnabled()){orderSubmitInProgress=false;showToast('হালখাতা অপশন এখন বন্ধ আছে','error');step=0;renderStep();return;}
-  const v = getHalkhataValidation();
-  if(!v.ok){orderSubmitInProgress=false;showToast(v.msg || 'তারিখ বেছে নিন','error');return;}
+  if(!authUser){showToast('Firebase লগইন নেই — আবার লগইন করুন','error');showLogin();return;}
+  if(authUser.uid!==SPO_ALLOWED_UID){showToast('এই অ্যাকাউন্টে হালখাতা জমার অনুমতি নেই।','error');await firebase.auth().signOut();return;}
+  if(!navigator.onLine){showToast('ইন্টারনেট সংযোগ নেই — নেট এলে আবার চেষ্টা করুন','error');return;}
+  if(!halkhataEnabled()){showToast('হালখাতা অপশন এখন বন্ধ আছে','error');step=0;renderStep();return;}
   const r = selectedRetailer;
-  if(!r || !r.id){orderSubmitInProgress=false;showToast('রিটেইলার পাওয়া যায়নি','error');return;}
-  const dates = (halkhataDraft.days === 2 ? [halkhataDraft.d1, halkhataDraft.d2] : [halkhataDraft.d1]).slice().sort();
-  nextBtn.disabled = true; nextBtn.textContent = 'পাঠানো হচ্ছে…';
-  let slowTimer = null;
+  if(!r?.id){showToast('রিটেইলার পাওয়া যায়নি','error');return;}
+  const read = halkhataRead;
+  if(read?.status !== 'ready' || !isCurrentHalkhata(read)){
+    showToast('সর্বশেষ তারিখ লোড হলে আবার চেষ্টা করুন।','error');
+    return;
+  }
+  const validity = getHalkhataValidation();
+  if(!validity.ok){showToast(validity.msg || 'তারিখ বেছে নিন','error');return;}
+
+  const dates = (halkhataDraft.days === 2 ? [halkhataDraft.d1, halkhataDraft.d2] : [halkhataDraft.d1]).sort();
+  const expected = halkhataRevision(read.data);
+  const route = selectedRoute || '';
+  const submittedAt = new Date().toISOString();
+  orderSubmitInProgress = true;
+  renderHalkhataStep();
+  const slowTimer = setTimeout(()=>showToast('তারিখ জমা দিতে সময় লাগছে। ফল আসা পর্যন্ত অপেক্ষা করুন।','error'), 8000);
   try{
     const ref = db.collection('halkhata_dates').doc(halkhataDocId(r));
-    // আগে জমা দেওয়া তারিখ হারিয়ে যায় না — নতুন তারিখ জমা দিলে পুরোনোটা history-তে রাখা হয়
-    let history = [];
-    const oldDoc = await ref.get();
-    if(oldDoc.exists){
-      const o = oldDoc.data() || {};
-      history = Array.isArray(o.history) ? o.history.slice(-19) : [];
-      if(Array.isArray(o.dates) && o.dates.length) history.push({ dates: o.dates, submittedAt: o.submittedAt || '' });
+    const result = await db.runTransaction(async transaction=>{
+      const snapshot = await transaction.get(ref);
+      const current = snapshot.exists ? snapshot.data() : null;
+      if(current && (current.createdByUid !== authUser.uid || (current.retailerId && String(current.retailerId) !== String(r.id)))){
+        throw new Error('সেভ করা হালখাতার রিটেইলার বা অ্যাকাউন্ট যাচাই করা যায়নি।');
+      }
+      const currentDates = Array.isArray(current?.dates) ? current.dates : [];
+      if(current && JSON.stringify(currentDates.slice().sort()) === JSON.stringify(dates)) return { data: current };
+      if(halkhataRevision(current) !== expected) return { conflict: true, data: current };
+      if((current?.history != null && !Array.isArray(current.history)) || (current?.dates != null && !Array.isArray(current.dates))){
+        throw new Error('আগের তারিখ বা ইতিহাসের তথ্য যাচাই করা যায়নি।');
+      }
+
+      const history = (current?.history || []).slice();
+      if(currentDates.length) history.push({ dates: currentDates, submittedAt: current.submittedAt || '' });
+      const previousRevision = current?.revision;
+      const revision = Number.isSafeInteger(previousRevision) && previousRevision < Number.MAX_SAFE_INTEGER ? previousRevision + 1 : 1;
+      const data = {
+        id: ref.id, retailerId: r.id, retailerName: r.name || '', retailerTrader: r.trader || '',
+        route, dates, dayCount: dates.length, submittedAt, createdByUid: authUser.uid, history, revision
+      };
+      transaction.set(ref, data, { merge: true });
+      return { data };
+    });
+    if(!isCurrentHalkhata(read)) return;
+    read.data = result.data;
+    read.conflict = Boolean(result.conflict);
+    if(result.conflict){
+      showToast('অন্য ডিভাইসে তারিখ বদলেছে। সর্বশেষ জমা দেখে আবার চেষ্টা করুন।','error');
+      return;
     }
-    const data = {
-      id: ref.id, retailerId: r.id, retailerName: r.name || '', retailerTrader: r.trader || '',
-      route: selectedRoute || '', dates, dayCount: dates.length,
-      submittedAt: new Date().toISOString(), createdByUid: authUser.uid, history
-    };
-    slowTimer = setTimeout(()=>{showToast('⚠️ পাঠাতে দেরি হচ্ছে। আবার সাবমিট করবেন না — নেট এলে নিজে থেকেই চলে যাবে।','error');}, 8000);
-    await ref.set(data);
-    clearTimeout(slowTimer);
-    orderSubmitInProgress = false; nextBtn.disabled = false; nextBtn.textContent = 'হালখাতার তারিখ জমা দিন';
-    halkhataExisting[r.id] = data;
     halkhataDraft = { retailerId: null, days: 1, d1: '', d2: '' };
+    halkhataRead = null;
     selectedRetailer = null;
     showSuccessPopup('হালখাতার তারিখ জমা হয়েছে', dates.map(halkhataFmt).join(' ও '), ()=>{ flowMode = 'order'; step = 0; renderStep(); });
-  }catch(err){
+  }catch(error){
+    if(isCurrentHalkhata(read)){
+      const message = error?.code === 'permission-denied' ? 'এই অ্যাকাউন্টে হালখাতার তথ্য সেভ করার অনুমতি পাওয়া যায়নি।' :
+        (error?.message || 'হালখাতার তারিখ সেভ করা যায়নি।');
+      showToast(message,'error');
+    }
+    console.error('Halkhata submit failed:', error);
+  }finally{
     clearTimeout(slowTimer);
-    orderSubmitInProgress = false; nextBtn.disabled = false; nextBtn.textContent = 'হালখাতার তারিখ জমা দিন';
-    let msg = err && err.message ? String(err.message) : 'অজানা Firebase error';
-    if(err && (/permission-denied|missing or insufficient permissions|permission/i.test(String(err.code||'')) || /permission-denied|missing or insufficient permissions|permission/i.test(msg))) msg = 'Firestore Security Rules এই SPO account-কে halkhata_dates কালেকশনে লেখার অনুমতি দেয়নি। অ্যাডমিনকে রুলস হালনাগাদ করতে বলুন।';
-    showToast(msg, 'error'); console.error('HALKHATA SUBMIT ERROR:', err);
+    orderSubmitInProgress = false;
+    if(isCurrentHalkhata(read)) renderHalkhataStep();
   }
 }
 
@@ -2295,6 +2390,11 @@ async function submitOrder(){
   const items = Object.values(cart);
   if(!items.length || items.length > 100){
     showToast('একটি অর্ডারে ১ থেকে ১০০টি পণ্য দিন।', 'error');
+    return;
+  }
+  if(getInactiveNewOrderItems().length){
+    step = 3;
+    renderStep();
     return;
   }
   const overItem = items.find(it=>getOverStockAmount(it.productName,it.cartonQty,it.pieceQty)>0);
