@@ -848,6 +848,7 @@ document.getElementById('logoutBtn').onclick = async ()=>{
 
 // ---------------- state ----------------
 let routes = [];
+let routeAliases = {};
 let retailers = [];    // {route, name, trader, address, mobile, currentDue, collections:[{date,amount}], id}
 let products  = [];    // {name, price, piecePrice, piecesPerCarton, code}
 let stocks    = [];    // {productName, qty}  -- কার্টুন এককে
@@ -984,8 +985,11 @@ function getPiecePrice(product){
 
 // পণ্যের ফিজিক্যাল স্টক (কার্টুন এককে)
 function getPhysicalStockQty(productName){
-  const st = stocks.find(s=>s.productName===productName);
-  return st ? (Number(st.qty)||0) : 0;
+  const key = String(productName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  return stocks.reduce((total, row)=>{
+    const name = String(row?.productName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    return name === key ? total + (Number(row.qty) || 0) : total;
+  }, 0);
 }
 
 // এখনো সিদ্ধান্ত হয়নি এমন (status: pending) অনলাইন অর্ডারগুলোতে এই পণ্যের
@@ -1215,7 +1219,7 @@ async function maybeLoadActivityDay(){
 
 function startListening(){
   stopListening(); const authUser=firebase.auth().currentUser; if(!authUser) return;
-  const unsubApp=db.collection('sales_system').doc('appData').onSnapshot((doc)=>{ if(navigator.onLine) setConn(true,'সংযুক্ত'); if(doc.exists){const data=doc.data(); routes=Array.isArray(data.routes)?data.routes:[]; retailers=Array.isArray(data.retailers)?data.retailers:[]; products=Array.isArray(data.products)?data.products:[]; stocks=Array.isArray(data.stocks)?data.stocks:[]; appSettings=(data.appSettings&&typeof data.appSettings==='object')?{stockValueDeductionPercent:15,...data.appSettings}:{stockValueDeductionPercent:15};} renderStep(); },(err)=>{console.error('appData read error:',err);setConn(false,'ডেটা পড়ার সমস্যা');});
+  const unsubApp=db.collection('sales_system').doc('appData').onSnapshot((doc)=>{ if(navigator.onLine) setConn(true,'সংযুক্ত'); if(doc.exists){const data=doc.data(); routes=Array.isArray(data.routes)?data.routes:[]; routeAliases=data.routeAliases||{}; retailers=Array.isArray(data.retailers)?data.retailers:[]; products=Array.isArray(data.products)?data.products:[]; stocks=Array.isArray(data.stocks)?data.stocks:[]; appSettings=(data.appSettings&&typeof data.appSettings==='object')?{stockValueDeductionPercent:15,...data.appSettings}:{stockValueDeductionPercent:15};} renderStep(); },(err)=>{console.error('appData read error:',err);setConn(false,'ডেটা পড়ার সমস্যা');});
   const ownUnsubs=startOwnDataListeners(authUser.uid);
   // রিড কমানোর জন্য sales_invoices ও retailer_collections আর পড়া হয় না;
   // এডমিন আজকের সংখ্যা ও রিটেইলারের বাকি একটা ছোট ডকুমেন্টে লিখে রাখে, শুধু সেটাই পড়া হয়।
@@ -1430,7 +1434,8 @@ function getMyActivity(){
   const myOrders = allOrders.filter(isMine).map(o=>({
     type:'order', id:o.id, date:o.date||'', createdAt:o.createdAt||0, status:o.status||'pending',
     retailerLabel: (o.retailerTrader||o.retailerName||'—') + (o.retailerName && o.retailerTrader ? ' ('+o.retailerName+')' : ''),
-    route:o.route||'', items:Array.isArray(o.items) ? o.items.filter(it=>it && typeof it==='object') : []
+    route:o.route||'', estimatedDiscountPercent:o.estimatedDiscountPercent,
+    items:Array.isArray(o.items) ? o.items.filter(it=>it && typeof it==='object') : []
   }));
   const myCols = allCollections.filter(isMine).map(o=>({
     type:'collection', id:o.id, date:o.date||'', createdAt:o.createdAt||0, status:o.status||'pending',
@@ -1453,22 +1458,50 @@ function statusMeta(status, type){
   return {cls:'pending', label:'⏳ পেন্ডিং'};
 }
 
-function getActivityLineMrp(item){
-  const cartonQty = Number(item.cartonQty ?? 0);
-  const pieceQty = Number(item.pieceQty ?? 0);
-  if(![cartonQty, pieceQty].every(quantity=>Number.isFinite(quantity) && quantity >= 0)) return null;
+const ORDER_ESTIMATE_DISCOUNT = 16;
 
-  const product = products.find(p=>p?.name === item.productName);
-  const cartonPrice = Number(product?.price || product?.cartonPrice || 0);
-  const storedPiecePrice = Number(product?.piecePrice || 0);
-  const piecePrice = Number.isFinite(storedPiecePrice) && storedPiecePrice > 0
-    ? storedPiecePrice
-    : getPiecePrice({ ...product, price: cartonPrice });
-  if(cartonQty > 0 && (!Number.isFinite(cartonPrice) || cartonPrice <= 0)) return null;
-  if(pieceQty > 0 && (!Number.isFinite(piecePrice) || piecePrice <= 0)) return null;
+function getCatalogOrderPricing(productName){
+  const product = products.find(p=>p?.name === productName);
+  const carton = Number(product?.price || product?.cartonPrice || 0);
+  const storedPiece = Number(product?.piecePrice || 0);
+  const piece = Number.isFinite(storedPiece) && storedPiece > 0 ?
+    storedPiece : getPiecePrice({ ...product, price: carton });
+  return {
+    carton: Number.isFinite(carton) && carton > 0 ? carton : null,
+    piece: Number.isFinite(piece) && piece > 0 ? piece : null
+  };
+}
 
-  const mrp = (cartonQty ? cartonQty * cartonPrice : 0) + (pieceQty ? pieceQty * piecePrice : 0);
-  return Number.isFinite(mrp) ? mrp : null;
+function getOrderEstimateDiscount(order){
+  const percent = order?.estimatedDiscountPercent;
+  return Number.isFinite(percent) && percent >= 0 && percent <= 100 ? percent : ORDER_ESTIMATE_DISCOUNT;
+}
+
+function getOrderLineMrp(item, pricing){
+  const qty = value => {
+    if(value == null) return 0;
+    return typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  };
+  const cartonQty = qty(item.cartonQty);
+  const pieceQty = qty(item.pieceQty);
+  if(![cartonQty, pieceQty].every(value=>Number.isFinite(value) && value >= 0)) return null;
+  const carton = pricing?.carton, piece = pricing?.piece;
+  if(cartonQty > 0 && (!Number.isFinite(carton) || carton <= 0)) return null;
+  if(pieceQty > 0 && (!Number.isFinite(piece) || piece <= 0)) return null;
+  const total = (cartonQty ? cartonQty * carton : 0) + (pieceQty ? pieceQty * piece : 0);
+  return Number.isFinite(total) ? total : null;
+}
+
+function prepareOrderItems(items, originalOrder){
+  const originalItems = new Map((Array.isArray(originalOrder?.items) ? originalOrder.items : [])
+    .filter(item=>item && typeof item.productName === 'string').map(item=>[item.productName, item]));
+  return items.map(item=>{
+    const original = originalItems.get(item.productName);
+    const line = { productName:item.productName, cartonQty:item.cartonQty || 0, pieceQty:item.pieceQty || 0 };
+    if(!original) line.orderPricing = getCatalogOrderPricing(item.productName);
+    else if(original.orderPricing != null) line.orderPricing = original.orderPricing;
+    return line;
+  });
 }
 
 function orderActivityDetails(order){
@@ -1479,21 +1512,26 @@ function orderActivityDetails(order){
     if(item.cartonQty) amounts.push(item.cartonQty + ' কার্টুন');
     if(item.pieceQty) amounts.push(item.pieceQty + ' পিস');
     const description = escapeHtml((item.productName ?? '') + ' — ' + amounts.join(' + '));
-    const mrp = getActivityLineMrp(item);
+    const mrp = getOrderLineMrp(item, item.orderPricing ?? getCatalogOrderPricing(item.productName));
     if(mrp === null){
       missingPrice = true;
-      return description + ' · বর্তমান দাম পাওয়া যায়নি';
+      return description + (item.orderPricing != null ? ' · সংরক্ষিত দাম পাওয়া যায়নি' : ' · বর্তমান দাম পাওয়া যায়নি');
     }
     mrpTotal += mrp;
     return description;
   }).join('<br/>');
+  const captured = order.items.filter(item=>item.orderPricing != null).length;
+  const pricingLabel = !captured ? 'বর্তমান পণ্যমূল্যে হিসাব' :
+    captured === order.items.length ? 'অর্ডার বা এডিটের সময় সংরক্ষিত দাম' :
+      'সংরক্ষিত দাম ও আগের দামের রেকর্ড না থাকা পণ্যের বর্তমান দাম';
   const hasTotal = order.items.length > 0 && !missingPrice && Number.isFinite(mrpTotal);
   const mrpText = hasTotal ? '৳' + mrpTotal.toLocaleString('en-BD', {maximumFractionDigits: 2}) : 'পাওয়া যায়নি';
-  const discountText = hasTotal ? '৳' + Math.round(mrpTotal * 0.84).toLocaleString('en-BD') : 'পাওয়া যায়নি';
+  const discount = getOrderEstimateDiscount(order);
+  const discountText = hasTotal ? '৳' + Math.round(mrpTotal * (100 - discount) / 100).toLocaleString('en-BD') : 'পাওয়া যায়নি';
   return `${lines}<div class="activity-totals">
-    <div class="activity-price-context">বর্তমান পণ্যমূল্যে হিসাব</div>
+    <div class="activity-price-context">${pricingLabel}</div>
     <div>মোট MRP ${mrpText}</div>
-    <div>১৬% ছাড়ের পর আনুমানিক দাম ${discountText}</div>
+    <div>${toBnDigits(discount)}% ছাড়ের পর আনুমানিক দাম ${discountText}</div>
   </div>`;
 }
 
@@ -1515,8 +1553,19 @@ function editOrder(orderId){
     showToast('এই অর্ডারটা আর এডিট করা যাবে না (ইতিমধ্যে সিদ্ধান্ত হয়ে গেছে)', 'error');
     return;
   }
-  const ret = retailers.find(r=>r.id===order.retailerId) ||
-              retailers.find(r=>r.route===order.route && r.trader===order.retailerTrader);
+  function currentRoute(route){
+    const visited = new Set();
+    while(Object.hasOwn(routeAliases, route) && !visited.has(route)){
+      visited.add(route);
+      route = routeAliases[route];
+    }
+    return route;
+  }
+  const matches = retailers.flatMap(retailer=>[retailer, ...(retailer.mergedRetailers || [])]
+    .filter(source=>order.retailerId ? String(source.id) === String(order.retailerId) :
+      source.trader === order.retailerTrader && (!order.route || currentRoute(source.route) === currentRoute(order.route)))
+    .map(()=>retailer));
+  const ret = matches.length === 1 ? matches[0] : null;
   if(!ret){
     showToast('এই রিটেইলারকে আর তালিকায় পাওয়া যাচ্ছে না', 'error');
     return;
@@ -1835,29 +1884,33 @@ function renderReviewStep(){
   updateOrderReviewButton();
   nextBtn.onclick = submitOrder;
 
-  const items = Object.values(cart);
+  const originalOrder = editingOrderId ? allOrders.find(o=>o.id === editingOrderId) : null;
+  const pending = getPendingOrderSubmission();
+  const items = pending?.data?.items ?? prepareOrderItems(Object.values(cart), originalOrder);
+  const discount = getOrderEstimateDiscount(pending?.data ?? originalOrder);
   const retailer = selectedRetailer;
   const retailerLabel = (retailer?.trader || retailer?.name || '') +
     (retailer?.trader && retailer?.name ? ' (' + retailer.name + ')' : '');
 
   let grandTotal = 0;
-  let rowsHtml = items.map((it, i)=>{
-    const prod = products.find(p=>p.name===it.productName);
-    const cartonPrice = Number(prod?.price || 0) || 0;
-    const piecePrice = prod ? getPiecePrice(prod) : 0;
-    const lineTotal = (it.cartonQty * cartonPrice) + (it.pieceQty * piecePrice);
-    grandTotal += lineTotal;
+  let missingPrice = false;
+  const rowsHtml = items.map((it, i)=>{
+    const pricing = it.orderPricing ?? getCatalogOrderPricing(it.productName);
+    const lineTotal = getOrderLineMrp(it, pricing);
+    if(lineTotal === null) missingPrice = true;
+    else grandTotal += lineTotal;
     const qtyParts = [];
     if(it.cartonQty) qtyParts.push(`${it.cartonQty} কার্টুন`);
     if(it.pieceQty) qtyParts.push(`${it.pieceQty} পিস`);
-    const unitPrice = it.cartonQty ? cartonPrice : piecePrice;
-    const unitLabel = it.cartonQty ? '/কার্টুন' : '/পিস';
+    const unitPrices = [];
+    if(it.cartonQty) unitPrices.push(Number.isFinite(pricing.carton) ? `৳${pricing.carton.toLocaleString('en-BD')}/কার্টুন` : 'কার্টুনের দাম পাওয়া যায়নি');
+    if(it.pieceQty) unitPrices.push(Number.isFinite(pricing.piece) ? `৳${pricing.piece.toLocaleString('en-BD')}/পিস` : 'পিসের দাম পাওয়া যায়নি');
     return `
       <tr>
         <td class="inv-td-name">${i+1}. ${escapeHtml(it.productName)}</td>
         <td class="inv-td-num">${escapeHtml(qtyParts.join(' + '))}</td>
-        <td class="inv-td-num">৳${unitPrice.toLocaleString('en-BD')}${unitLabel}</td>
-        <td class="inv-td-num inv-td-total">৳${lineTotal.toLocaleString('en-BD')}</td>
+        <td class="inv-td-num">${unitPrices.join('<br>')}</td>
+        <td class="inv-td-num inv-td-total">${lineTotal === null ? '—' : '৳' + lineTotal.toLocaleString('en-BD')}</td>
       </tr>`;
   }).join('');
 
@@ -1882,11 +1935,11 @@ function renderReviewStep(){
       </div>
       <div class="invoice-total-row">
         <span>মোট দাম MRP</span>
-        <span class="amt">৳${grandTotal.toLocaleString('en-BD')}</span>
+        <span class="amt">${missingPrice ? 'পাওয়া যায়নি' : '৳' + grandTotal.toLocaleString('en-BD')}</span>
       </div>
       <div class="invoice-total-row" style="background:var(--paper-2);border-top:1px dashed var(--line);">
-        <span style="font-size:12.5px;color:var(--ink-soft);">ডিসকাউন্ট দাম (১৬% বাদে)</span>
-        <span class="amt" style="font-size:16px;color:var(--ok);">৳${Math.round(grandTotal*0.84).toLocaleString('en-BD')}</span>
+        <span style="font-size:12.5px;color:var(--ink-soft);">${toBnDigits(discount)}% ছাড়ের পর আনুমানিক দাম</span>
+        <span class="amt" style="font-size:16px;color:var(--ok);">${missingPrice ? 'পাওয়া যায়নি' : '৳' + Math.round(grandTotal * (100 - discount) / 100).toLocaleString('en-BD')}</span>
       </div>` : `<div class="empty-state">কোনো পণ্য যুক্ত করা হয়নি</div>`}
     </div>`;
 }
@@ -1959,12 +2012,24 @@ function isCurrentHalkhata(read){
 }
 
 async function loadHalkhataDates(retailer){
-  const read = { retailerId: retailer.id, status: 'loading', data: null, conflict: false };
+  const collection = db.collection('halkhata_dates');
+  const read = { retailerId: retailer.id, status: 'loading', ref: collection.doc(halkhataDocId(retailer)), data: null, conflict: false };
   halkhataRead = read;
   try{
-    const snapshot = await db.collection('halkhata_dates').doc(halkhataDocId(retailer)).get({ source:'server' });
+    const snapshot = await read.ref.get({ source:'server' });
     if(snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) throw new Error('Halkhata server read is pending');
     read.data = snapshot.exists ? snapshot.data() : null;
+    if(!read.data){
+      // Some existing documents predate the retailer-based document ID.
+      const legacy = await collection.where('retailerId', '==', retailer.id).limit(2).get({ source:'server' });
+      if(legacy.metadata.fromCache || legacy.metadata.hasPendingWrites || legacy.size > 1){
+        throw new Error('Halkhata legacy record could not be identified');
+      }
+      if(legacy.size === 1){
+        read.ref = legacy.docs[0].ref;
+        read.data = legacy.docs[0].data();
+      }
+    }
     read.status = 'ready';
     if(halkhataRead === read && halkhataDraft.retailerId === retailer.id && !halkhataDraft.d1 && !halkhataDraft.d2){
       const dates = Array.isArray(read.data?.dates) ? read.data.dates : [];
@@ -1977,14 +2042,22 @@ async function loadHalkhataDates(retailer){
   if(isCurrentHalkhata(read)) renderHalkhataStep();
 }
 
+function isValidHalkhataDate(value){
+  if(typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 function getHalkhataValidation(){
   if(halkhataRead?.status !== 'ready' || halkhataRead.retailerId !== halkhataDraft.retailerId) return { ok:false, msg:'' };
   const today = getLocalISODate();
   const d1 = halkhataDraft.d1, d2 = halkhataDraft.d2;
   if(!d1) return { ok:false, msg:'' };
+  if(!isValidHalkhataDate(d1)) return { ok:false, msg:'ক্যালেন্ডারের বৈধ তারিখ বেছে নিন।' };
   if(d1 < today) return { ok:false, msg:'আগের তারিখ দেওয়া যাবে না — আজ বা পরের তারিখ বেছে নিন।' };
   if(halkhataDraft.days === 2){
     if(!d2) return { ok:false, msg:'' };
+    if(!isValidHalkhataDate(d2)) return { ok:false, msg:'ক্যালেন্ডারের বৈধ তারিখ বেছে নিন।' };
     if(d2 < today) return { ok:false, msg:'আগের তারিখ দেওয়া যাবে না — আজ বা পরের তারিখ বেছে নিন।' };
     if(d1 === d2) return { ok:false, msg:'দুটো তারিখ আলাদা হতে হবে।' };
   }
@@ -2086,7 +2159,7 @@ async function submitHalkhata(){
   renderHalkhataStep();
   const slowTimer = setTimeout(()=>showToast('তারিখ জমা দিতে সময় লাগছে। ফল আসা পর্যন্ত অপেক্ষা করুন।','error'), 8000);
   try{
-    const ref = db.collection('halkhata_dates').doc(halkhataDocId(r));
+    const ref = read.ref;
     const result = await db.runTransaction(async transaction=>{
       const snapshot = await transaction.get(ref);
       const current = snapshot.exists ? snapshot.data() : null;
@@ -2101,12 +2174,16 @@ async function submitHalkhata(){
       }
 
       const history = (current?.history || []).slice();
-      if(currentDates.length) history.push({ dates: currentDates, submittedAt: current.submittedAt || '' });
+      if(currentDates.length) {
+        const previous = { dates: currentDates, submittedAt: current.submittedAt || '' };
+        if(typeof current.submittedByUid === 'string') previous.submittedByUid = current.submittedByUid;
+        history.push(previous);
+      }
       const previousRevision = current?.revision;
       const revision = Number.isSafeInteger(previousRevision) && previousRevision < Number.MAX_SAFE_INTEGER ? previousRevision + 1 : 1;
       const data = {
         id: ref.id, retailerId: r.id, retailerName: r.name || '', retailerTrader: r.trader || '',
-        route, dates, dayCount: dates.length, submittedAt, createdByUid: authUser.uid, history, revision
+        route, dates, dayCount: dates.length, submittedAt, createdByUid: authUser.uid, submittedByUid: authUser.uid, history, revision
       };
       transaction.set(ref, data, { merge: true });
       return { data };
@@ -2397,6 +2474,12 @@ async function submitOrder(){
     renderStep();
     return;
   }
+  if(items.some(item=>typeof item.productName !== 'string' || !item.productName.trim() ||
+      ![item.cartonQty, item.pieceQty].every(qty=>Number.isFinite(qty) && qty >= 0) ||
+      !(item.cartonQty > 0 || item.pieceQty > 0))){
+    showToast('পণ্য ও পরিমাণ ঠিক করে আবার চেষ্টা করুন।', 'error');
+    return;
+  }
   const overItem = items.find(it=>getOverStockAmount(it.productName,it.cartonQty,it.pieceQty)>0);
   if(overItem){
     showToast(`"${overItem.productName}" স্টকের চেয়ে বেশি — ঠিক করে আবার চেষ্টা করুন`, 'error');
@@ -2422,7 +2505,8 @@ async function submitOrder(){
     retailerTrader: selectedRetailer.trader || '',
     retailerId: selectedRetailer.id || '',
     retailerName: selectedRetailer.name || '',
-    items: items.map(it=>({ productName: it.productName, cartonQty: it.cartonQty || 0, pieceQty: it.pieceQty || 0 })),
+    items: prepareOrderItems(items, oldOrder),
+    estimatedDiscountPercent: getOrderEstimateDiscount(oldOrder),
     status: 'pending',
     createdAt: oldOrder?.createdAt || startedAt,
     updatedAt: isEdit ? startedAt : null,
