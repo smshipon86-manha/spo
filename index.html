@@ -723,6 +723,83 @@
   }
   .invoice-total-row .amt{font-size:19px;color:var(--ok);}
 </style>
+<style>
+    .success-confetti {
+        position: absolute;
+        inset: 0;
+        z-index: 1;
+        overflow: hidden;
+        pointer-events: none;
+    }
+
+    .success-confetti > span {
+        position: absolute;
+        border-radius: 1px;
+        animation: success-confetti-flight linear both;
+    }
+
+    @keyframes success-confetti-flight {
+        from {
+            opacity: 0;
+            transform: translate3d(0, 0, 0) rotate(var(--confetti-angle));
+            animation-timing-function: cubic-bezier(0.18, 0.62, 0.34, 1);
+        }
+        4%, 82% {
+            opacity: 0.94;
+        }
+        32% {
+            transform: translate3d(var(--confetti-spread), var(--confetti-rise), 0)
+                rotate(var(--confetti-spin)) rotateY(170deg);
+            animation-timing-function: cubic-bezier(0.48, 0.05, 0.8, 0.74);
+        }
+        to {
+            opacity: 0;
+            transform: translate3d(var(--confetti-drift), var(--confetti-drop), 0)
+                rotate(calc(var(--confetti-spin) * 2)) rotateY(560deg);
+        }
+    }
+
+    @media print, (prefers-reduced-motion: reduce) {
+        .success-confetti {
+            display: none;
+        }
+    }
+</style>
+<script>
+    function playSuccessConfetti(popup) {
+        popup.querySelector('.success-confetti')?.remove();
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+        const layer = document.createElement('div');
+        layer.className = 'success-confetti';
+        layer.setAttribute('aria-hidden', 'true');
+        const colors = ['#0a9e5c', '#38bdf8', '#f8c537', '#f65b91', '#7557d3', '#ff9147'];
+        const pieceCount = window.innerWidth < 600 ? 84 : 120;
+        const maxSpread = Math.min(window.innerWidth * 0.46, 450);
+
+        for (let index = 0; index < pieceCount; index++) {
+            const piece = document.createElement('span');
+            const spread = (Math.random() * 2 - 1) * maxSpread;
+            piece.style.backgroundColor = colors[index % colors.length];
+            piece.style.left = `${49 + Math.random() * 2}%`;
+            piece.style.top = `${59 + Math.random() * 2}%`;
+            piece.style.width = `${2.5 + Math.random() * 3}px`;
+            piece.style.height = `${4 + Math.random() * 5}px`;
+            piece.style.animationDuration = `${1400 + Math.random() * 250}ms`;
+            piece.style.animationDelay = `${Math.random() * 65}ms`;
+            piece.style.setProperty('--confetti-spread', `${spread}px`);
+            piece.style.setProperty('--confetti-rise', `${-8 - Math.random() * 49}vh`);
+            piece.style.setProperty('--confetti-drift', `${spread + (Math.random() - 0.5) * 100}px`);
+            piece.style.setProperty('--confetti-drop', `${20 + Math.random() * 27}vh`);
+            piece.style.setProperty('--confetti-angle', `${(Math.random() - 0.5) * 180}deg`);
+            piece.style.setProperty('--confetti-spin', `${(Math.random() - 0.5) * 600}deg`);
+            layer.appendChild(piece);
+        }
+
+        popup.appendChild(layer);
+        window.setTimeout(() => layer.remove(), 1750);
+    }
+</script>
 </head>
 <body>
 
@@ -943,6 +1020,7 @@ function showSuccessPopup(title, subtitle, onDone){
       <div class="success-sub">${escapeHtml(subtitle)}</div>
     </div>`;
   document.body.appendChild(overlay);
+  playSuccessConfetti(overlay);
   const finish = ()=>{ overlay.remove(); if(onDone) onDone(); };
   overlay.onclick = finish;
   setTimeout(finish, 1800);
